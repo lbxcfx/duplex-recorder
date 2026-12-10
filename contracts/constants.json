@@ -1,7 +1,7 @@
 {
   "_meta": {
     "description": "唯一真相源：所有模块必须从此文件加载常量，禁止在代码中硬编码。",
-    "baseline": "record/多说话人全双工音频采集系统产品方案_v3.0.md",
+    "baseline": "docs/product-spec-v3.0.md",
     "schema_version": "1.0"
   },
 
