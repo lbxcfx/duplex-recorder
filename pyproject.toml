@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duplex-recorder"
+version = "0.1.0"
+description = "多说话人全双工音频采集系统（基线：方案 v3.0）——契约层 + Python 离线流水线"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "soxr>=0.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools]
+packages = [
+    "contracts",
+    "src",
+    "src.pipeline",
+    "src.pipeline.io",
+    "src.pipeline.qc",
+    "src.pipeline.align",
+    "src.pipeline.heal",
+    "src.pipeline.timeline",
+    "src.pipeline.resample",
+    "src.pipeline.mix",
+    "src.pipeline.vad",
+    "src.pipeline.verify",
+    "src.pipeline.naming",
+]
+
+[tool.setuptools.package-data]
+contracts = ["constants.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]
+python_files = ["test_*.py"]
+addopts = "-q"

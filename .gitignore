@@ -1,0 +1,25 @@
+# ── 运行期数据（录音、分片、参考轨、manifest、WAL、自签证书） ──
+# 全部含个人信息，禁止入库；需要归档请走离线流水线的脱敏命名。
+data/
+
+# ── Node ──
+node_modules/
+npm-debug.log*
+.npm/
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# ── 编辑器 / 系统 ──
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

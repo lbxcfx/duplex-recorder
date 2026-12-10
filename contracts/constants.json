@@ -1,0 +1,152 @@
+{
+  "_meta": {
+    "description": "唯一真相源：所有模块必须从此文件加载常量，禁止在代码中硬编码。",
+    "baseline": "record/多说话人全双工音频采集系统产品方案_v3.0.md",
+    "schema_version": "1.0"
+  },
+
+  "AUDIO": {
+    "RAW_SAMPLE_RATE": 48000,
+    "OUT_SAMPLE_RATE": 16000,
+    "OUT_BITS": 16,
+    "OUT_CHANNELS": 1,
+    "FRAME_MS": 20,
+    "FRAME_SAMPLES_RAW": 960,
+    "BYTES_PER_SAMPLE": 2,
+    "OUT_BYTES_PER_HOUR": 115200000
+  },
+
+  "CHUNK": {
+    "SEC": 30,
+    "SAMPLES_RAW": 1440000,
+    "BYTES": 2880000
+  },
+
+  "SESSION": {
+    "MAX_SEC": 2700,
+    "MIN_SEC": 300,
+    "MAX_PARTICIPANTS": 17,
+    "MAX_SPEAKERS": 15,
+    "ALL_LEFT_GRACE_MS": 10000,
+    "UPLOAD_TIMEOUT_HOURS": 24,
+    "MIN_VALID_SPEECH_RATIO": 0.25,
+    "MIN_VALID_SPEECH_RATIO_APPLIES_FROM_SEC": 900,
+    "ONLINE_FLOOR": 2,
+    "ONLINE_FLOOR_DURATION_MS": 30000,
+    "TICK_INTERVAL_MS": 250,
+    "CLOSE_TOLERANCE_MS": 2000
+  },
+
+  "SPEAKER": {
+    "VALID_MIN_SEC": 60,
+    "MAX_SEC": 14400
+  },
+
+  "MUTE": {
+    "DEBOUNCE_MS": 500,
+    "BOUNDARY_EXCLUSION_MS": 200,
+    "STOP_MIC_TRACK_ON_MUTE": false
+  },
+
+  "CAPTURE": {
+    "ECHO_CANCELLATION": false,
+    "NOISE_SUPPRESSION": false,
+    "AUTO_GAIN_CONTROL": false,
+    "VOICE_ISOLATION": false,
+    "CHANNEL_COUNT": 1,
+    "SAMPLE_RATE": 48000
+  },
+
+  "BUFFER": {
+    "IDB_SOFT_CAP_MB": 20,
+    "IDB_HARD_CAP_MB": 320,
+    "OVERFLOW_BLOCK_SEC": 60
+  },
+
+  "RECORDER": {
+    "IDENTITY_PREFIX": "__recorder__",
+    "LEADER_SUFFIX": "_leader",
+    "STANDBY_SUFFIX": "_standby",
+    "KIND": "recorder",
+    "STANDBY_MODE": "cold",
+    "MASK_OK": 0,
+    "MASK_LOSS": 1,
+    "MASK_PLC": 2,
+    "MASK_RECORDER_GAP": 3,
+    "MAX_SAMPLES_PER_PART": 14400000,
+    "MAX_SEQ_GAP_FRAMES": 300
+  },
+
+  "ALIGN": {
+    "RESIDUAL_MS": 5,
+    "P95_MS": 10,
+    "MIN_WINDOWS_HIGH": 3,
+    "MIN_WINDOWS_MEDIUM": 1,
+    "PSR_MIN": 4.0,
+    "WINDOW_MIN_MS": 400,
+    "WINDOW_MAX_MS": 4000,
+    "DRIFT_COMPENSATE_MIN_PPM": 0,
+    "E_ARRIVAL_UPPER_BOUND_MS": 50
+  },
+
+  "HEAL": {
+    "CROSSFADE_MS": 15,
+    "WARN_RATIO": 0.15,
+    "WARN_SEC": 30,
+    "BLOCK_RATIO": 0.30,
+    "BLOCK_SEC": 60,
+    "BLOCK_ABS_SEC": 300,
+    "UNHEALABLE_WARN_SEC": 30,
+    "UNHEALABLE_BLOCK_SEC": 60
+  },
+
+  "RESAMPLE": {
+    "CUTOFF_HZ": 7400,
+    "STOPBAND_DB": 80,
+    "QUALITY": "VHQ"
+  },
+
+  "MIX": {
+    "TARGET_PEAK": 0.944,
+    "TARGET_PEAK_DBFS": -0.5
+  },
+
+  "QC": {
+    "CROSSTALK_LIMIT_DB": -25,
+    "R1_BAND_HZ": [4000, 8000],
+    "R2_BAND_HZ": [8000, 16000],
+    "REF_BAND_HZ": [300, 3400],
+    "NARROWBAND_CUTOFF_HZ": 3400,
+    "SUSPECTED_PROCESSING_ENABLED": true,
+    "SUSPECTED_PROCESSING_CALIBRATED": false
+  },
+
+  "BIAS": {
+    "ARRIVAL_FORMULA": "rtt_responder",
+    "ABS_CAPTURE_TIME_FORMULA": "rtt_pair_mean"
+  },
+
+  "NAMING": {
+    "TRACK_PATTERN": "{topic}_{speaker_id}_{record_time}.wav",
+    "MIX_PATTERN": "{topic}_mix_{record_time}.wav",
+    "ANNOTATION_PATTERN": "{topic}_{session_id}_{record_time}.json",
+    "META_PATTERN": "{topic}_{session_id}_{record_time}_meta.json",
+    "FORBIDDEN_FIELDS": ["speaker_name", "real_name", "nickname", "gender", "age", "age_group"]
+  },
+
+  "RTT": {
+    "GOOD_MS": 80,
+    "WARN_MS": 150
+  },
+
+  "PORTAL": {
+    "_comment": "会议门户外壳（注册/登录/预定/会议号）。录制契约不受影响；本组常量仅门户模块消费。",
+    "MEETING_CODE_DIGITS": 9,
+    "MEETING_CODE_RETRY": 8,
+    "PASSWORD_MIN_LEN": 6,
+    "PASSWORD_MAX_LEN": 64,
+    "DISPLAY_NAME_MAX_LEN": 32,
+    "TOKEN_TTL_HOURS": 168,
+    "MAX_MEETINGS_PER_USER": 1000
+  }
+}

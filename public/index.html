@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#006eff">
+<title>全双工采集会议</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+
+<!-- ═══════════ 账号：登录 / 注册（单卡片居中） ═══════════ -->
+<div id="view-auth" class="view auth-view">
+  <div class="auth-shell">
+    <div class="auth-card">
+    <div class="auth-brand-mobile">
+      <div class="brand-logo">🎙</div>
+      <h1>全双工采集会议</h1>
+      <p class="brand-sub">多说话人 · 全双工 · 高保真音频采集</p>
+    </div>
+
+    <div class="auth-tabs">
+      <button id="tab-login" class="auth-tab active">登录</button>
+      <button id="tab-register" class="auth-tab">注册</button>
+    </div>
+
+    <!-- 登录：用户名 / 手机号 / 邮箱 任一 + 密码 -->
+    <form id="form-login" class="auth-form" autocomplete="on">
+      <label>账号
+        <input id="login-identifier" placeholder="用户名 / 手机号 / 邮箱" autocomplete="username">
+      </label>
+      <label>密码
+        <input id="login-password" type="password" placeholder="请输入密码" autocomplete="current-password">
+      </label>
+      <p id="login-error" class="err"></p>
+      <button id="btn-do-login" type="submit" class="btn-primary btn-block">登 录</button>
+    </form>
+
+    <!-- 注册：账号（用户名/手机号/邮箱任一）+ 密码 + 个人信息（采集标签） -->
+    <form id="form-register" class="auth-form" hidden autocomplete="on">
+      <label>账号
+        <input id="reg-identifier" placeholder="用户名 / 手机号 / 邮箱" autocomplete="off">
+      </label>
+      <label>密码
+        <input id="reg-password" type="password" placeholder="6–64 位" autocomplete="new-password">
+      </label>
+      <label>确认密码
+        <input id="reg-password2" type="password" placeholder="再输入一遍密码" autocomplete="new-password">
+      </label>
+      <hr class="form-sep">
+      <p class="form-hint">以下信息用于采集数据标签（不含身份信息，姓名仅会中显示）</p>
+      <label>姓名（会中显示名）
+        <input id="reg-name" maxlength="32" placeholder="如：张三">
+      </label>
+      <div class="form-grid">
+        <label>语种
+          <select id="reg-language">
+            <option value="de">德语 de</option><option value="en">英语 en</option>
+            <option value="fr">法语 fr</option><option value="es">西班牙语 es</option>
+            <option value="it">意大利语 it</option><option value="pt">葡萄牙语 pt</option>
+            <option value="nl">荷兰语 nl</option><option value="pl">波兰语 pl</option>
+          </select>
+        </label>
+        <label>性别
+          <select id="reg-gender">
+            <option value="female">女</option><option value="male">男</option><option value="other">其他</option>
+          </select>
+        </label>
+        <label>年龄段
+          <select id="reg-age">
+            <option>18-30</option><option>31-45</option><option>46-60</option><option>60+</option>
+          </select>
+        </label>
+        <label>常驻环境
+          <select id="reg-env">
+            <option value="indoor">室内</option><option value="outdoor">室外</option>
+            <option value="vehicle">车内</option><option value="other">其他</option>
+          </select>
+        </label>
+      </div>
+      <p id="register-error" class="err"></p>
+      <button id="btn-do-register" type="submit" class="btn-primary btn-block">注册并登录</button>
+    </form>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 主页（内容居中，仅 加入会议 / 预定会议） ═══════════ -->
+<div id="view-home" class="view home-view" hidden>
+  <aside class="home-rail">
+    <div class="rail-user">
+      <div class="rail-avatar" id="rail-avatar" title="账号">🙂</div>
+      <div class="rail-name" id="rail-name"></div>
+    </div>
+    <div class="rail-item active">📹<span>会议</span></div>
+    <div class="rail-bottom">
+      <button id="btn-logout" class="rail-btn" title="退出登录"><span class="logout-ico">⏻</span><span>退出登录</span></button>
+    </div>
+  </aside>
+
+  <main class="home-main">
+    <div class="home-center">
+      <div class="home-actions">
+        <div class="action-cell">
+          <button id="btn-open-join" class="action-btn">＋</button>
+          <span>加入会议</span>
+        </div>
+        <div class="action-cell">
+          <button id="btn-open-schedule" class="action-btn">📅</button>
+          <span>预定会议</span>
+        </div>
+      </div>
+
+      <div class="home-schedule">
+        <div class="home-schedule-head">
+          <h2 id="home-date">--</h2>
+          <p class="home-account" id="home-account"></p>
+        </div>
+        <div class="meeting-list-head">我的会议</div>
+        <div id="meeting-list" class="meeting-list">
+          <div class="meeting-empty">
+            <div class="empty-cup">☕</div>
+            <p>暂无会议</p>
+            <p class="empty-sub">点击上方「预定会议」创建，或「加入会议」凭会议号入会</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- ═══════════ 弹窗：预定会议（精简版） ═══════════ -->
+<div id="modal-schedule" class="modal-mask" hidden>
+  <div class="modal">
+    <div class="modal-head"><h3>预定会议</h3><button class="modal-close" data-close="modal-schedule">✕</button></div>
+    <div class="modal-body">
+      <div class="field-row"><span class="field-label">主题</span>
+        <input id="sch-topic" maxlength="64">
+      </div>
+      <div class="field-row"><span class="field-label">开始</span>
+        <input id="sch-date" type="date">
+        <input id="sch-time" type="time">
+      </div>
+      <div class="field-row"><span class="field-label">时长</span>
+        <select id="sch-duration">
+          <option value="15">15分钟</option>
+          <option value="30" selected>30分钟</option>
+          <option value="45">45分钟</option>
+        </select>
+      </div>
+      <div class="field-row"><span class="field-label">语种</span>
+        <select id="sch-language">
+          <option value="de">德语 de</option><option value="en">英语 en</option>
+          <option value="fr">法语 fr</option><option value="es">西班牙语 es</option>
+          <option value="it">意大利语 it</option><option value="pt">葡萄牙语 pt</option>
+          <option value="nl">荷兰语 nl</option><option value="pl">波兰语 pl</option>
+        </select>
+      </div>
+      <div class="field-row"><span class="field-label">描述</span>
+        <textarea id="sch-desc" rows="2" maxlength="500" placeholder="添加会议描述（选填，仅门户展示）"></textarea>
+      </div>
+      <div class="field-row"><span class="field-label">人数</span>
+        <span class="field-static">上限 15 人（2–15 人全双工采集）</span>
+      </div>
+      <p id="schedule-error" class="err"></p>
+    </div>
+    <div class="modal-foot">
+      <button id="btn-do-schedule" class="btn-primary btn-block">预 定</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 弹窗：预定成功（会议号） ═══════════ -->
+<div id="modal-scheduled" class="modal-mask" hidden>
+  <div class="modal modal-sm">
+    <div class="modal-head"><h3>预定成功</h3><button class="modal-close" data-close="modal-scheduled">✕</button></div>
+    <div class="modal-body scheduled-body">
+      <p class="scheduled-topic" id="scheduled-topic"></p>
+      <p class="scheduled-label">会议号</p>
+      <p class="scheduled-code" id="scheduled-code">--- --- ---</p>
+      <button id="btn-copy-code" class="btn-ghost">复制会议号</button>
+      <p class="scheduled-hint">将会议号发给其他参会人，对方在「加入会议」中输入即可入会</p>
+    </div>
+    <div class="modal-foot modal-foot-2">
+      <button id="btn-scheduled-later" class="btn-ghost">稍后入会</button>
+      <button id="btn-scheduled-join" class="btn-primary">立即入会</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 弹窗：加入会议 ═══════════ -->
+<div id="modal-join" class="modal-mask" hidden>
+  <div class="modal">
+    <div class="modal-head modal-head-center"><h3>加入会议</h3><button class="modal-close" data-close="modal-join">✕</button></div>
+    <div class="modal-body">
+      <label class="join-label">会议号
+        <input id="join-code" placeholder="请输入会议号" inputmode="numeric" autocomplete="off">
+      </label>
+      <label class="join-label">您的名称
+        <input id="join-name" maxlength="32">
+      </label>
+      <div class="join-settings">
+        <p class="join-settings-title">会议设置</p>
+        <label class="check-line"><input type="checkbox" id="join-mic" checked> 入会开启麦克风</label>
+        <p class="join-note">本系统为音频采集会议：请佩戴<strong>有线耳机</strong>，入会前将自动进行设备自检。</p>
+      </div>
+      <p id="join-error" class="err"></p>
+    </div>
+    <div class="modal-foot">
+      <button id="btn-do-join" class="btn-primary btn-block">加入会议</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ 会前设备检测（仿腾讯会议入会前检测，保留采集自检） ═══════════ -->
+<div id="view-prejoin" class="view prejoin-view" hidden>
+  <div class="prejoin-card">
+    <div class="modal-head"><h3>设备检测</h3><button id="btn-prejoin-back" class="modal-close">✕</button></div>
+    <p class="prejoin-meeting" id="prejoin-meeting"></p>
+
+    <div class="device-panel" id="panel-speaker">
+      <div class="device-head"><h3>扬声器</h3><span class="device-status" id="speaker-status">未确认</span></div>
+      <div class="device-row">
+        <select id="sel-output" aria-label="输出设备"></select>
+        <button id="btn-speaker-test" class="btn-ghost">测试扬声器</button>
+      </div>
+      <div class="meter-row">
+        <span class="meter-label">输出等级</span>
+        <div class="meter" id="meter-output"></div>
+      </div>
+      <div class="meter-row">
+        <span class="meter-label">输出音量</span>
+        <input type="range" class="vol" id="vol-output" min="0" max="1" step="0.01" value="1" aria-label="输出音量">
+      </div>
+      <p class="device-hint" id="speaker-hint">点击"测试扬声器"应能听到两声哔音，且等级条跳动。听不到请更换扬声器。</p>
+      <label class="check-line speaker-confirm"><input type="checkbox" id="chk-speaker-ok"> 我已听到测试音，扬声器正常</label>
+    </div>
+
+    <div class="device-panel" id="panel-mic">
+      <div class="device-head"><h3>麦克风</h3><span class="device-status" id="mic-status">未检测</span></div>
+      <div class="device-row">
+        <select id="sel-input" aria-label="输入设备"></select>
+        <button id="btn-mic-test" class="btn-ghost">检测麦克风</button>
+      </div>
+      <div class="meter-row">
+        <span class="meter-label">输入等级</span>
+        <div class="meter" id="meter-input"></div>
+      </div>
+      <div class="meter-row">
+        <span class="meter-label">输入音量</span>
+        <input type="range" class="vol" id="vol-input" min="0" max="1" step="0.01" value="1" aria-label="输入音量">
+      </div>
+      <p class="mic-readout" id="mic-readout">电平 -- dBFS</p>
+      <p class="device-hint" id="mic-hint">对着麦克风正常说话：等级条会随音量高低跳动，音量越大条越高；收到声音后徽标即变 ✓ 正常。</p>
+    </div>
+
+    <p class="prejoin-note">请使用<strong>有线耳机或本机麦克风</strong>。收到声音并确认扬声器后，即可点击下方按钮入会。</p>
+    <button id="btn-selfcheck" class="btn-primary btn-block">入 会</button>
+    <p id="selfcheck-status" class="prejoin-status"></p>
+    <p id="selfcheck-error" class="err"></p>
+  </div>
+</div>
+
+<!-- ═══════════ 会中（仿腾讯会议主界面） ═══════════ -->
+<div id="view-room" class="view room-view" hidden>
+  <header class="room-top">
+    <div class="room-top-left">
+      <span class="room-badge">采集中</span>
+      <span id="room-timer" class="room-timer">00:00</span>
+      <span class="room-net" id="room-net" title="网络往返时延">▂▄▆ <em id="room-rtt">--</em>ms</span>
+    </div>
+    <div class="room-top-mid" id="room-topic-title"></div>
+    <div class="room-top-right">
+      <span class="room-state" id="room-state">连接中</span>
+      <span class="room-code" id="room-code"></span>
+    </div>
+  </header>
+
+  <div class="room-banner" id="room-banner" hidden></div>
+
+  <main class="room-stage">
+    <div id="member-grid" class="member-grid"></div>
+    <div class="topic-strip" id="room-cards"></div>
+  </main>
+
+  <footer class="room-toolbar">
+    <button id="btn-mute" class="tool-btn" title="麦克风（静音切换）">
+      <span class="tool-icon" id="mute-icon">
+        <!-- 竖直话筒：emoji 🎤 自带 45° 斜角，故改用矢量图标 -->
+        <svg class="ico ico-mic" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="9" y="2.6" width="6" height="10.8" rx="3"/>
+          <path d="M5.6 11.2a6.4 6.4 0 0 0 12.8 0"/>
+          <path d="M12 17.6v3.2"/><path d="M8.6 20.8h6.8"/>
+        </svg>
+        <svg class="ico ico-mic-off" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="9" y="2.6" width="6" height="10.8" rx="3"/>
+          <path d="M5.6 11.2a6.4 6.4 0 0 0 12.8 0"/>
+          <path d="M12 17.6v3.2"/><path d="M8.6 20.8h6.8"/>
+          <path d="M4.4 3.8 19.6 20.2"/>
+        </svg>
+        <i class="speech-dot" id="speech-dot" aria-hidden="true"></i>
+      </span>
+      <span id="mute-label">静音</span>
+      <span class="sr-only" id="speech-text">未检测到说话</span>
+    </button>
+    <button id="btn-members" class="tool-btn">
+      <span class="tool-icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="9.2" cy="8" r="3.2"/>
+          <path d="M3.4 20a5.8 5.8 0 0 1 11.6 0"/>
+          <path d="M15.8 5.4a3.2 3.2 0 0 1 0 5.2"/>
+          <path d="M17.4 14.6A5.8 5.8 0 0 1 20.8 20"/>
+        </svg>
+      </span><span>成员(<em id="member-count">1</em>)</span>
+    </button>
+    <button id="btn-invite" class="tool-btn">
+      <span class="tool-icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M10.6 13.4a4 4 0 0 0 5.6 0l2.3-2.3a4 4 0 1 0-5.6-5.6l-1.3 1.3"/>
+          <path d="M13.4 10.6a4 4 0 0 0-5.6 0l-2.3 2.3a4 4 0 1 0 5.6 5.6l1.3-1.3"/>
+        </svg>
+      </span><span>邀请</span>
+    </button>
+    <button id="btn-devices" class="tool-btn">
+      <span class="tool-icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 7.5h8.6"/><path d="M17.4 7.5H20"/>
+          <circle cx="15" cy="7.5" r="2.1"/>
+          <path d="M4 16.5h2.6"/><path d="M11.4 16.5H20"/>
+          <circle cx="9" cy="16.5" r="2.1"/>
+        </svg>
+      </span><span>设备</span>
+    </button>
+    <div class="toolbar-spacer"></div>
+    <button id="btn-end" class="btn-end">
+      <span class="tool-icon">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 3.4v7.2"/><path d="M7.6 6.2a6.6 6.6 0 1 0 8.8 0"/>
+        </svg>
+      </span><span>结束会议</span>
+    </button>
+  </footer>
+
+  <!-- 成员侧栏 -->
+  <aside id="members-panel" class="side-panel" hidden>
+    <div class="side-head"><h3>成员</h3><button class="modal-close" id="btn-members-close">✕</button></div>
+    <ul id="members-list" class="members-list"></ul>
+  </aside>
+</div>
+
+<!-- ═══════════ 上传结算 ═══════════ -->
+<div id="view-uploading" class="view center-view" hidden>
+  <div class="result-card">
+    <h2>正在上传采集数据</h2>
+    <p class="result-sub">请保持页面打开，全部分片确认入库后即可关闭。</p>
+    <progress id="upload-bar" value="0" max="1"></progress>
+    <p class="stat"><span id="upload-done">0</span> / <span id="upload-total">0</span> 块</p>
+    <p id="upload-status"></p>
+  </div>
+</div>
+
+<div id="view-done" class="view center-view" hidden>
+  <div class="result-card">
+    <div class="result-icon ok">✓</div>
+    <h2>上传完成</h2>
+    <p class="result-sub">本地分片已全部确认入库，数据将进入离线流水线处理。</p>
+    <button id="btn-back-home" class="btn-primary">返回主页</button>
+  </div>
+</div>
+
+<div id="view-failed" class="view center-view" hidden>
+  <div class="result-card">
+    <div class="result-icon bad">✗</div>
+    <h2>本次采集失败</h2>
+    <p id="failed-reason" class="err"></p>
+    <button id="btn-retry" class="btn-primary">返回主页</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

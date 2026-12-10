@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>麦克风信号诊断</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif; margin: 0; padding: 24px; background: #f6f7f9; color: #1a1a1a; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #666; margin-bottom: 20px; }
+  .card { background: #fff; border: 1px solid #e3e6ea; border-radius: 10px; padding: 16px 20px; margin-bottom: 16px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  button { font: inherit; padding: 8px 16px; border: 1px solid #c9ced6; background: #fff; border-radius: 8px; cursor: pointer; }
+  button:hover { background: #f0f2f5; }
+  button.primary { background: #1a6cff; border-color: #1a6cff; color: #fff; }
+  button.primary:hover { background: #1559d6; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  select { font: inherit; padding: 8px 10px; border: 1px solid #c9ced6; border-radius: 8px; min-width: 320px; }
+  .grid { display: grid; grid-template-columns: 200px 1fr; gap: 6px 16px; }
+  .grid .k { color: #666; }
+  .grid .v { font-family: Consolas, monospace; }
+  .big { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
+  .metric { border: 1px solid #e3e6ea; border-radius: 8px; padding: 10px 12px; }
+  .metric .lbl { font-size: 12px; color: #666; }
+  .metric .val { font-size: 22px; font-family: Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .band { display: grid; grid-template-columns: 110px 1fr 110px; align-items: center; gap: 10px; margin: 6px 0; }
+  .bar { height: 14px; background: #eef0f3; border-radius: 7px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: #1a6cff; transition: width .12s linear; }
+  .verdict { padding: 12px 14px; border-radius: 8px; font-weight: 600; margin-top: 12px; }
+  .verdict.bad { background: #fdecec; color: #b3261e; border: 1px solid #f5c6c3; }
+  .verdict.good { background: #e8f5e9; color: #1b5e20; border: 1px solid #c8e6c9; }
+  .verdict.wait { background: #fff8e1; color: #8a6d00; border: 1px solid #ffe08a; }
+  canvas { width: 100%; height: 110px; background: #0f1115; border-radius: 8px; display: block; }
+  .hint { font-size: 13px; color: #666; }
+  code { background: #f1f3f5; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>麦克风信号诊断</h1>
+<div class="sub">判断麦克风交付的到底是人声，还是低频摆动 / 直流。数据只在本机分析，不上传。</div>
+
+<div class="card">
+  <div class="row">
+    <button id="btn-perm">① 授权并列出设备</button>
+    <select id="devices" disabled><option>（先授权）</option></select>
+    <button id="btn-start" class="primary" disabled>② 开始采集</button>
+    <button id="btn-stop" disabled>停止</button>
+  </div>
+  <div class="row hint">
+    四项处理：<label><input type="radio" name="proc" value="off" checked> 全关（方案 §5.3）</label>
+    <label><input type="radio" name="proc" value="on"> 全开（对比用）</label>
+  </div>
+  <div class="grid" id="settings"></div>
+</div>
+
+<div class="card">
+  <div class="big">
+    <div class="metric"><div class="lbl">直流偏移 DC</div><div class="val" id="m-dc">—</div></div>
+    <div class="metric"><div class="lbl">交流 RMS</div><div class="val" id="m-rms">—</div></div>
+    <div class="metric"><div class="lbl">峰值</div><div class="val" id="m-peak">—</div></div>
+    <div class="metric"><div class="lbl">过零率</div><div class="val" id="m-zcr">—</div></div>
+  </div>
+
+  <div id="bands"></div>
+
+  <div class="verdict wait" id="verdict">等待采集…</div>
+  <div class="hint" style="margin-top:8px">判据：0–20 Hz 占比 &gt; 90% 且语音带（100–3400 Hz）低于 −70 dBFS → 麦克风未交付人声。</div>
+</div>
+
+<div class="card">
+  <div class="hint" style="margin-bottom:6px">时域波形（最近 0.34 秒）</div>
+  <canvas id="wave" width="1200" height="220"></canvas>
+  <div class="hint" style="margin:10px 0 6px">频谱（0–8 kHz，对数幅度）</div>
+  <canvas id="spec" width="1200" height="220"></canvas>
+</div>
+
+<div class="card">
+  <div class="row">
+    <button id="btn-rec" disabled>录 5 秒并回放</button>
+    <span class="hint">直接对照：<b>能不能听到自己的声音</b></span>
+  </div>
+  <audio id="player" controls style="width:100%"></audio>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+const BANDS = [
+  { lo: 0,    hi: 20,    label: '0–20 Hz 摆动' },
+  { lo: 20,   hi: 100,   label: '20–100 Hz' },
+  { lo: 100,  hi: 3400,  label: '100–3400 Hz 语音' },
+  { lo: 3400, hi: 8000,  label: '3400–8000 Hz' },
+  { lo: 8000, hi: 24000, label: '> 8000 Hz' },
+];
+
+let ctx = null, stream = null, analyser = null, srcNode = null, timer = null, rafId = null;
+let timeBuf = null, freqBuf = null;
+const hist = [];   // 最近 1 秒时域，绘波形
+
+// 分带条
+for (const b of BANDS) {
+  const el = document.createElement('div');
+  el.className = 'band';
+  el.innerHTML = `<span>${b.label}</span><div class="bar"><i></i></div><span class="v"></span>`;
+  $('bands').appendChild(el);
+  b.el = el;
+}
+
+function listDevices() {
+  return navigator.mediaDevices.enumerateDevices()
+    .then((list) => list.filter((d) => d.kind === 'audioinput'));
+}
+
+$('btn-perm').onclick = async () => {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach((t) => t.stop());     // 只为拿 label 权限
+    const devs = await listDevices();
+    const sel = $('devices');
+    sel.innerHTML = '';
+    for (const d of devs) {
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = d.label || `（未命名设备 ${d.deviceId.slice(0, 8)}）`;
+      sel.appendChild(o);
+    }
+    sel.disabled = false;
+    $('btn-start').disabled = false;
+    $('settings').innerHTML = `<span class="k">已发现设备</span><span class="v">${devs.length} 个</span>`;
+  } catch (e) {
+    alert('授权失败：' + e.message);
+  }
+};
+
+function procFlags() {
+  const on = document.querySelector('input[name="proc"]:checked').value === 'on';
+  return { echoCancellation: on, noiseSuppression: on, autoGainControl: on, voiceIsolation: on };
+}
+
+$('btn-start').onclick = async () => {
+  stopAll();
+  const deviceId = $('devices').value;
+  const flags = procFlags();
+  const constraints = {
+    audio: {
+      deviceId: { exact: deviceId },
+      channelCount: 1,
+      sampleRate: 48000,
+      ...flags,
+    },
+  };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (e) {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } } });
+    } catch (e2) {
+      alert('打开麦克风失败：' + e2.message);
+      return;
+    }
+  }
+
+  const track = stream.getAudioTracks()[0];
+  const st = track.getSettings ? track.getSettings() : {};
+  const cap = track.getCapabilities ? track.getCapabilities() : {};
+  const rows = [
+    ['设备名称', track.label],
+    ['deviceId', (st.deviceId || '').slice(0, 24)],
+    ['实际采样率', st.sampleRate + ' Hz'],
+    ['声道数', st.channelCount],
+    ['echoCancellation', st.echoCancellation],
+    ['noiseSuppression', st.noiseSuppression],
+    ['autoGainControl', st.autoGainControl],
+    ['voiceIsolation', st.voiceIsolation],
+    ['groupId', (st.groupId || '').slice(0, 16)],
+  ];
+  if (cap.sampleRate) rows.push(['设备支持采样率', JSON.stringify(cap.sampleRate)]);
+  $('settings').innerHTML = rows.map(([k, v]) =>
+    `<span class="k">${k}</span><span class="v">${v === undefined ? '—' : String(v)}</span>`).join('');
+
+  ctx = new AudioContext({ sampleRate: 48000 });
+  if (ctx.state === 'suspended') await ctx.resume();
+  srcNode = ctx.createMediaStreamSource(stream);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 16384;
+  analyser.smoothingTimeConstant = 0.4;
+  srcNode.connect(analyser);
+  timeBuf = new Float32Array(analyser.fftSize);
+  freqBuf = new Float32Array(analyser.frequencyBinCount);
+
+  $('btn-stop').disabled = false;
+  $('btn-rec').disabled = false;
+  $('btn-start').disabled = true;
+  hist.length = 0;
+  timer = setInterval(tick, 100);
+  drawLoop();
+};
+
+function stopAll() {
+  if (timer) clearInterval(timer);
+  timer = null;
+  if (rafId) cancelAnimationFrame(rafId);
+  rafId = null;
+  if (srcNode) { try { srcNode.disconnect(); } catch {} srcNode = null; }
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  if (ctx) { ctx.close(); ctx = null; }
+  analyser = null;
+  $('btn-stop').disabled = true;
+  $('btn-rec').disabled = true;
+  $('btn-start').disabled = false;
+}
+
+$('btn-stop').onclick = () => { stopAll(); $('verdict').className = 'verdict wait'; $('verdict').textContent = '已停止'; };
+
+function fmtDb(x) { return x <= -200 ? '−∞' : x.toFixed(1) + ' dBFS'; }
+
+function tick() {
+  if (!analyser) return;
+  analyser.getFloatTimeDomainData(timeBuf);
+  analyser.getFloatFrequencyData(freqBuf);
+
+  // 时域：DC / AC-RMS / 峰值 / 过零
+  let sum = 0, peak = 0;
+  for (let i = 0; i < timeBuf.length; i++) {
+    sum += timeBuf[i];
+    const a = Math.abs(timeBuf[i]);
+    if (a > peak) peak = a;
+  }
+  const dc = sum / timeBuf.length;
+  let acc = 0, cross = 0, prev = 0;
+  for (let i = 0; i < timeBuf.length; i++) {
+    const d = timeBuf[i] - dc;
+    acc += d * d;
+    if ((d >= 0) !== (prev >= 0)) cross++;
+    prev = d;
+  }
+  const rms = Math.sqrt(acc / timeBuf.length);
+
+  $('m-dc').textContent = dc.toFixed(4);
+  $('m-rms').textContent = fmtDb(20 * Math.log10(rms || 1e-12));
+  $('m-peak').textContent = fmtDb(20 * Math.log10(peak || 1e-12));
+  $('m-zcr').textContent = Math.round(cross / (timeBuf.length / 48000)) + ' /s';
+
+  // 频域分带
+  const binHz = 48000 / analyser.fftSize;
+  const energies = BANDS.map(() => 0);
+  let total = 0;
+  for (let k = 1; k < freqBuf.length; k++) {
+    const hz = k * binHz;
+    const p = Math.pow(10, freqBuf[k] / 10);
+    total += p;
+    for (let bi = 0; bi < BANDS.length; bi++) {
+      if (hz >= BANDS[bi].lo && hz < BANDS[bi].hi) { energies[bi] += p; break; }
+    }
+  }
+  BANDS.forEach((b, i) => {
+    const share = total > 0 ? energies[i] / total : 0;
+    const db = 10 * Math.log10(energies[i] || 1e-30);
+    b.el.querySelector('i').style.width = Math.min(100, share * 100).toFixed(1) + '%';
+    b.el.querySelector('.v').textContent = (share * 100).toFixed(2) + '%  ' + db.toFixed(0) + ' dB';
+  });
+
+  const lowShare = total > 0 ? energies[0] / total : 0;
+  const voiceDb = 10 * Math.log10(energies[2] || 1e-30);
+  const v = $('verdict');
+  if (lowShare > 0.9 && voiceDb < -70) {
+    v.className = 'verdict bad';
+    v.textContent = '⚠ 低频摆动主导（' + (lowShare * 100).toFixed(0) + '%），语音带仅 ' + voiceDb.toFixed(0)
+      + ' dB —— 麦克风没有交付人声，请对着麦克风说话看数字是否变化';
+  } else if (voiceDb > -60) {
+    v.className = 'verdict good';
+    v.textContent = '✓ 语音带能量正常（' + voiceDb.toFixed(0) + ' dB），麦克风在收音';
+  } else {
+    v.className = 'verdict wait';
+    v.textContent = '语音带 ' + voiceDb.toFixed(0) + ' dB，低于 −60：可能没说话、或增益过低、或选错了设备';
+  }
+
+  // 波形历史
+  hist.push(...timeBuf);
+  const keep = 48000 * 0.34;
+  if (hist.length > keep) hist.splice(0, hist.length - keep);
+}
+
+function drawLoop() {
+  if (!analyser) return;
+  rafId = requestAnimationFrame(drawLoop);
+
+  const w = $('wave'), wc = w.getContext('2d');
+  wc.fillStyle = '#0f1115';
+  wc.fillRect(0, 0, w.width, w.height);
+  wc.strokeStyle = '#2a3140';
+  wc.beginPath(); wc.moveTo(0, w.height / 2); wc.lineTo(w.width, w.height / 2); wc.stroke();
+  wc.strokeStyle = '#4da3ff';
+  wc.lineWidth = 1.2;
+  wc.beginPath();
+  const n = hist.length;
+  for (let i = 0; i < n; i++) {
+    const x = (i / n) * w.width;
+    const y = w.height / 2 - hist[i] * (w.height / 2) * 0.9;
+    i === 0 ? wc.moveTo(x, y) : wc.lineTo(x, y);
+  }
+  wc.stroke();
+
+  const s = $('spec'), sc = s.getContext('2d');
+  sc.fillStyle = '#0f1115';
+  sc.fillRect(0, 0, s.width, s.height);
+  sc.strokeStyle = '#2a3140';
+  for (const f of [20, 100, 300, 1000, 3400, 8000]) {
+    const x = (f / 8000) * s.width;
+    sc.beginPath(); sc.moveTo(x, 0); sc.lineTo(x, s.height); sc.stroke();
+    sc.fillStyle = '#5b6472'; sc.font = '11px Consolas';
+    sc.fillText(f + 'Hz', x + 3, 12);
+    sc.fillStyle = '#4da3ff';
+  }
+  sc.strokeStyle = '#4da3ff';
+  sc.beginPath();
+  const bins = freqBuf.length;
+  const maxHz = 8000;
+  for (let x = 0; x < s.width; x++) {
+    const k = Math.floor((x / s.width) * (maxHz / (48000 / analyser.fftSize)));
+    const db = freqBuf[Math.min(bins - 1, k)];
+    const y = s.height - ((Math.max(-120, Math.min(0, db)) + 120) / 120) * s.height;
+    x === 0 ? sc.moveTo(x, y) : sc.lineTo(x, y);
+  }
+  sc.stroke();
+}
+
+$('btn-rec').onclick = () => {
+  if (!stream) return;
+  const mr = new MediaRecorder(stream);
+  const chunks = [];
+  mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  mr.onstop = () => {
+    const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
+    $('player').src = URL.createObjectURL(blob);
+  };
+  mr.start();
+  $('btn-rec').disabled = true;
+  $('btn-rec').textContent = '录制中… 5s';
+  setTimeout(() => { mr.stop(); $('btn-rec').disabled = false; $('btn-rec').textContent = '录 5 秒并回放'; }, 5000);
+};
+
+window.addEventListener('beforeunload', stopAll);
+</script>
+</body>
+</html>

@@ -1,0 +1,328 @@
+/**
+ * manifest 汇总与不变量校验。
+ *
+ * manifest 是离线流水线的**唯一输入**（方案 v3.0 §2.2）。
+ * 本模块负责：汇总服务端状态 + 断言六条不变量。任一不变量违反即抛错，
+ * 拒绝产出 manifest——宁可不产出，也不让流水线在错误前提下运行。
+ */
+import {
+  A, SESSION, refSamplesRaw, targetSamples16k, maskLength,
+} from '../../../contracts/index.js';
+
+export class ManifestInvariantError extends Error {
+  /**
+   * @param {string} msg
+   * @param {string} [invariant]
+   */
+  constructor(msg, invariant) {
+    super(msg);
+    this.name = 'ManifestInvariantError';
+    this.invariant = invariant ?? 'unknown';
+  }
+}
+
+/**
+ * 超时收尾：把期望分段按**实际到账分片**重建为连续前缀子段。
+ *
+ * 方案 §3.1：UPLOADING 24h 超时 → 按实际到账数据产出 manifest。
+ * 缺块不得静默当作"没说过"：每个被截断的子段携带
+ * `expected_audio_sample_index_end`（截断前的真实段尾），
+ * 离线流水线据此把缺失后缀交给热备拼接兜底（M14）。
+ *
+ * 规则：
+ *   - 段内到账分片按 chunk_index 排序，切成极大连续 run
+ *     （chunk_index 连续 且 first_sample_index 首尾相接）；
+ *   - 每个 run 成为一个子段，segment_id 重新编号（1 起）；
+ *   - 首个 run 之前有缺块、或 run 之间有缺块、或末 run 未到段尾 →
+ *     该子段写 expected_audio_sample_index_end = 原期望段尾；
+ *   - 完全无到账分片的段整体丢弃（其期望区间由相邻子段的 expected 字段
+ *     无法表达时，流水线按闭麦处理——该情形属全员未上传，数据本就不可用）。
+ *
+ * @param {Array<object>} expectedSegs 客户端上报的 recording_segments
+ * @param {Array<object>} chunks 实际到账分片（getStatus 输出）
+ * @returns {{segments: Array<object>, chunks: Array<object>, truncated: boolean}}
+ */
+export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
+  const segments = [];
+  const outChunks = [];
+  let truncated = false;
+  let nextId = 1;
+  for (const seg of [...expectedSegs].sort(
+    (a, b) => a.audio_sample_index_start - b.audio_sample_index_start,
+  )) {
+    const cs = chunks
+      .filter((c) => c.segment_id === seg.segment_id)
+      .sort((a, b) => a.chunk_index - b.chunk_index);
+    if (cs.length === 0) {
+      truncated = true;
+      continue;
+    }
+    // 切成极大连续 run
+    /** @type {Array<Array<object>>} */
+    const runs = [];
+    let cur = [cs[0]];
+    for (let i = 1; i < cs.length; i += 1) {
+      const prev = cur[cur.length - 1];
+      const c = cs[i];
+      const contiguous = c.chunk_index === prev.chunk_index + 1
+        && c.first_sample_index === prev.first_sample_index + prev.sample_count;
+      if (contiguous) cur.push(c);
+      else { runs.push(cur); cur = [c]; }
+    }
+    runs.push(cur);
+
+    const segStart = seg.audio_sample_index_start;
+    const segEnd = seg.audio_sample_index_end;
+    for (const [ri, run] of runs.entries()) {
+      const runStart = run[0].first_sample_index;
+      const runEnd = run[run.length - 1].first_sample_index + run[run.length - 1].sample_count;
+      const isLast = ri === runs.length - 1;
+      const sub = {
+        ...seg,
+        segment_id: nextId,
+        audio_sample_index_start: runStart,
+        audio_sample_index_end: runEnd,
+      };
+      // 末 run 未到期望段尾 → 记录期望尾段（缺失后缀供热备兜底）
+      if (isLast && runEnd < segEnd) {
+        sub.expected_audio_sample_index_end = segEnd;
+        truncated = true;
+      }
+      if (ri > 0 || runStart > segStart) truncated = true;
+      segments.push(sub);
+      for (const [ci, c] of run.entries()) {
+        outChunks.push({ ...c, segment_id: nextId, chunk_index: ci });
+      }
+      nextId += 1;
+    }
+  }
+  return { segments, chunks: outChunks, truncated };
+}
+
+/**
+ * 断言 manifest 六条不变量（方案 v3.0 §2.2）。
+ * @param {object} m
+ */
+export function assertManifestInvariants(m) {
+  const problems = [];
+
+  // 1. durationMs === t_end − t0，且 0 < durationMs ≤ MAX_SEC×1000
+  if (m.t0_mono_ms == null || m.t_end_mono_ms == null) {
+    problems.push(['I1', 't0_mono_ms / t_end_mono_ms 缺失']);
+  } else {
+    const d = m.t_end_mono_ms - m.t0_mono_ms;
+    if (d !== m.duration_ms) {
+      problems.push(['I1', `duration_ms=${m.duration_ms} 与 t_end−t0=${d} 不一致`]);
+    }
+    if (d <= 0) problems.push(['I1', `duration_ms 必须为正：${d}`]);
+    if (d > SESSION.MAX_SEC * 1000) {
+      problems.push(['I1', `duration_ms=${d} 超过硬上限 ${SESSION.MAX_SEC * 1000}`]);
+    }
+  }
+
+  // 2. target_samples_16k === round(D × 16000 / 1000)
+  const expectN = targetSamples16k(m.duration_ms);
+  if (m.target_samples_16k !== expectN) {
+    problems.push(['I2', `target_samples_16k=${m.target_samples_16k} 应为 ${expectN}`]);
+  }
+
+  const expectRef = refSamplesRaw(m.duration_ms);
+  for (const sp of m.speakers ?? []) {
+    // 3. 每名说话人 ref_parts 采样点数之和 === round(D × 48000 / 1000)
+    const refSum = (sp.ref_parts ?? []).reduce((a, p) => a + p.sample_count, 0);
+    if (refSum !== expectRef) {
+      problems.push(['I3', `${sp.speaker_id} 参考轨采样点数之和 ${refSum} 应为 ${expectRef}`]);
+    }
+
+    // 3b. 每个 ref_part 的 mask 长度必须匹配
+    for (const p of sp.ref_parts ?? []) {
+      if (p.mask_length !== maskLength(p.sample_count)) {
+        problems.push(['I3', `${sp.speaker_id} part${p.part} mask_length=${p.mask_length} 应为 ${maskLength(p.sample_count)}`]);
+      }
+    }
+
+    // 4. local_chunks 采样点数之和 === 各 recording_segments 长度之和
+    const segLen = (sp.recording_segments ?? []).reduce(
+      (a, s) => a + (s.audio_sample_index_end - s.audio_sample_index_start), 0,
+    );
+    const chunkSum = (sp.local_chunks ?? []).reduce((a, c) => a + c.sample_count, 0);
+    if (segLen !== chunkSum) {
+      problems.push(['I4', `${sp.speaker_id} 分段总长 ${segLen} 与分片总长 ${chunkSum} 不一致`]);
+    }
+
+    // 5. local_chunks 按 (segment_id, chunk_index) 连续无空洞、无重叠
+    const bySeg = new Map();
+    for (const c of sp.local_chunks ?? []) {
+      if (!bySeg.has(c.segment_id)) bySeg.set(c.segment_id, []);
+      bySeg.get(c.segment_id).push(c);
+    }
+    for (const [segId, chunks] of bySeg.entries()) {
+      chunks.sort((a, b) => a.chunk_index - b.chunk_index);
+      for (let i = 0; i < chunks.length; i += 1) {
+        if (chunks[i].chunk_index !== i) {
+          problems.push(['I5', `${sp.speaker_id} seg${segId} chunk_index 不连续：期望 ${i}，实际 ${chunks[i].chunk_index}`]);
+          break;
+        }
+      }
+      // 原始域连续性：first_sample_index 必须首尾相接
+      const seg = (sp.recording_segments ?? []).find((s) => s.segment_id === segId);
+      if (seg) {
+        let cursor = seg.audio_sample_index_start;
+        for (const c of chunks) {
+          if (c.first_sample_index !== cursor) {
+            problems.push(['I5', `${sp.speaker_id} seg${segId} chunk${c.chunk_index} first_sample_index=${c.first_sample_index} 应为 ${cursor}`]);
+            break;
+          }
+          cursor += c.sample_count;
+        }
+        if (cursor !== seg.audio_sample_index_end) {
+          problems.push(['I5', `${sp.speaker_id} seg${segId} 分片末尾 ${cursor} 应等于分段末尾 ${seg.audio_sample_index_end}`]);
+        }
+      } else {
+        problems.push(['I5', `${sp.speaker_id} 分片引用了不存在的 segment_id=${segId}`]);
+      }
+    }
+
+    // 6. recording_segments 之间互不重叠（闭麦区间不录）
+    const segs = [...(sp.recording_segments ?? [])].sort(
+      (a, b) => a.audio_sample_index_start - b.audio_sample_index_start,
+    );
+    for (let i = 1; i < segs.length; i += 1) {
+      if (segs[i].audio_sample_index_start < segs[i - 1].audio_sample_index_end) {
+        problems.push(['I6', `${sp.speaker_id} 分段 ${segs[i - 1].segment_id} 与 ${segs[i].segment_id} 重叠`]);
+      }
+    }
+    for (const s of segs) {
+      if (s.audio_sample_index_end <= s.audio_sample_index_start) {
+        problems.push(['I6', `${sp.speaker_id} 分段 ${s.segment_id} 长度非正`]);
+      }
+    }
+  }
+
+  if (problems.length > 0) {
+    const detail = problems.map(([inv, msg]) => `  [${inv}] ${msg}`).join('\n');
+    throw new ManifestInvariantError(
+      `manifest 不变量违反（${problems.length} 项）：\n${detail}`,
+      problems[0][0],
+    );
+  }
+  return true;
+}
+
+/**
+ * manifest 汇总器。
+ */
+export class ManifestBuilder {
+  /**
+   * @param {Object} deps
+   * @param {import('../upload/chunks.js').ChunkUploadService} deps.uploads
+   * @param {import('./recorder-registry.js').RecorderRegistry} [deps.recorders]
+   */
+  constructor({ uploads, recorders }) {
+    this._uploads = uploads;
+    this._recorders = recorders ?? null;
+  }
+
+  /**
+   * 汇总并校验。
+   *
+   * @param {import('../orchestrator/session.js').Session} session
+   * @param {Array<object>} speakerMeta 每名说话人的元数据（speaker_id / 标签 / RTT 等）
+   * @param {Object} [opts]
+   * @param {boolean} [opts.truncateToReceived] 超时收尾：按实际到账分片重建连续前缀段
+   *   （方案 §3.1 UPLOADING 24h 超时路径）。缺块后缀写 expected_audio_sample_index_end，
+   *   由离线流水线热备兜底；正常路径（尾块齐备）不得启用。
+   * @returns {object} session-manifest
+   */
+  build(session, speakerMeta, { truncateToReceived = false } = {}) {
+    const tl = session.timeline();
+    if (tl.t0MonoMs === null || tl.tEndMonoMs === null) {
+      throw new ManifestInvariantError('session 尚未冻结 T_end，不能产出 manifest', 'I1');
+    }
+
+    const chunkIndex = this._uploads.listBySession(session.sessionId);
+    const floorStats = typeof session.onlineFloorStats === 'function'
+      ? session.onlineFloorStats()
+      : { totalMs: 0, maxStreakMs: 0 };
+
+    /** @type {Array<object>} */
+    const speakers = [];
+    for (const meta of speakerMeta) {
+      let localChunks = (chunkIndex.get(meta.speaker_id) ?? []).map((c) => ({
+        segment_id: c.segment_id,
+        chunk_index: c.chunk_index,
+        object_key: c.object_key,
+        sample_rate: c.sample_rate,
+        sample_count: c.sample_count,
+        first_sample_index: c.first_sample_index,
+        md5: c.md5,
+      }));
+      let recordingSegments = meta.recording_segments ?? [];
+      if (truncateToReceived) {
+        const rebuilt = rebuildSegmentsForTimeout(recordingSegments, localChunks);
+        recordingSegments = rebuilt.segments;
+        localChunks = rebuilt.chunks;
+      }
+      const refParts = this._recorders
+        ? this._recorders.partsFor(session.sessionId, meta.speaker_id)
+        : [];
+
+      speakers.push({
+        speaker_id: meta.speaker_id,
+        identity: meta.identity,
+        role: meta.role ?? 'speaker',
+        gender: meta.gender ?? null,
+        age_group: meta.age_group ?? null,
+        environment: meta.environment ?? null,
+        device: meta.device ?? null,
+        os_version: meta.os_version ?? null,
+        browser_version: meta.browser_version ?? null,
+        consent_id: meta.consent_id ?? null,
+        joined_at_mono_ms: meta.joined_at_mono_ms,
+        left_at_mono_ms: meta.left_at_mono_ms ?? null,
+        rtt_median_ms: meta.rtt_median_ms ?? null,
+        rtt_p95_ms: meta.rtt_p95_ms ?? null,
+        clock_jump_detected: meta.clock_jump_detected ?? false,
+        selfcheck_agc_linearity_ok: meta.selfcheck_agc_linearity_ok ?? null,
+        recording_segments: recordingSegments,
+        mute_events: meta.mute_events ?? [],
+        buffer_overflow_events: meta.buffer_overflow_events ?? [],
+        local_chunks: localChunks,
+        ref_parts: refParts,
+      });
+    }
+
+    /** @type {object} */
+    const manifest = {
+      schema_version: '1.0',
+      session_id: session.sessionId,
+      topic: session.topic,
+      topic_prompt: session.topicPrompt,
+      ai_topic_cards: session.aiTopicCards,
+      language: session.language,
+      record_time: session.recordTime,
+      t0_mono_ms: tl.t0MonoMs,
+      t_end_mono_ms: tl.tEndMonoMs,
+      duration_ms: tl.durationMs,
+      target_samples_16k: tl.targetSamples16k,
+      anchor_mode: 'arrival',
+      /**
+       * 方案 §3.4.3 ⑥：录制期在线未失联真人跌破 2 人的时长（毫秒）。
+       * `online_below_floor_max_streak_ms` 为最长**连续**跌破时长——判据取连续值
+       * （方案原文"持续 > 30s"）；`online_below_floor_ms` 为累计值，仅诊断。
+       * 两者均由进离房时间线精确计算，与 tick 轮询频率无关。
+       */
+      online_below_floor_ms: Math.round(floorStats.totalMs),
+      online_below_floor_max_streak_ms: Math.round(floorStats.maxStreakMs),
+      speakers,
+      recorder: this._recorders
+        ? this._recorders.recorderInfo(session.sessionId)
+        : { leader_identity: null, parts: [], switchovers: [] },
+    };
+
+    assertManifestInvariants(manifest);
+    return manifest;
+  }
+}
+
+export { A };

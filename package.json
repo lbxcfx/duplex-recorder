@@ -1,0 +1,19 @@
+{
+  "name": "duplex-recorder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "多说话人全双工音频采集系统（基线：方案 v3.0）",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test \"tests/unit/**/*.mjs\"",
+    "test:integration": "node --test \"tests/integration/**/*.mjs\"",
+    "test:py": "python -m pytest tests/unit -q",
+    "test:py:integration": "python -m pytest tests/integration -q",
+    "test:all": "node --test \"tests/**/*.mjs\" && python -m pytest -q",
+    "pipeline": "python -m src.pipeline.cli",
+    "serve": "node src/server/api/main.js"
+  }
+}
