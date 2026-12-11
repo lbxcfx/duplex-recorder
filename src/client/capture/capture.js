@@ -5,17 +5,21 @@
  *   - 四项音频处理（回声消除/降噪/自动增益/语音隔离）**全部关闭**
  *   - `stopMicTrackOnMute: false`：闭麦不释放底层轨道 → 开麦零延迟、零 getUserMedia、采样率恒定
  *   - 闭麦边界以 worklet 回报的 `audio_sample_index` 为**权威**，`click_mono_ms` 仅诊断用
- *   - 闭麦不录：闭麦期间不产出本地分片数据，但**继续发布全零静音帧**——
- *     等价 LiveKit `dtx:false` + `stopMicTrackOnMute:false`，参考轨保持连续
- *     （§3.2 明示的设计依赖：若闭麦断流，参考轨会留下真实缺口被标 loss）
+ *   - 闭麦不录、不传：闭麦期间既不产出本地分片，也**不上行**整帧闭麦的媒体帧
+ *     （节约上行带宽与服务端参考轨存储）。恢复上行的首帧携带 `mutedFrames`
+ *     （紧邻其前、因闭麦而未发送的帧数），服务端据此把该区间记为数字静音
+ *     （mask=0，与此前"发全零帧"的参考轨内容逐位一致），而不是误标为网络丢包。
+ *     跨越开/闭麦边界的帧照常发送（闭麦部分为零）。
  *
  * 输出三条流：
- *   - `onSamples(samples, startSampleIndex)`  每个音频量子，供 M9 分块
- *   - `onMediaFrame(frame)`                   每 960 采样一帧，供 M6 传输
+ *   - `onSamples(samples, startSampleIndex)`  每个音频量子（48k 原样），供 M9 分块
+ *   - `onMediaFrame(frame)`                   每 20ms 一帧，**抽取为 16k**（320 采样），
+ *                                             供 M6 实时传输（方案 v3.1：实时链路 16k 省流量）
  *   - `onSegmentStart/End(segment)`           开麦分段，供 manifest
  */
 import { A, CAPTURE, MUTE } from '../../../contracts/index.js';
 import { WORKLET_MSG } from './worklet-protocol.js';
+import { Decimator3, DECIMATION_FACTOR } from './decimate.js';
 
 /**
  * getUserMedia 约束：四项处理必须全关（方案 §5.3）。
@@ -63,6 +67,14 @@ export class CaptureEngine {
    * @param {boolean} [opts.localOnly] 仅本地录制：闭麦时**仍发媒体帧**（参考轨兜底）。
    *   用于本地缓冲硬上限（方案 §3.4.1：>320MB 停止本地录制，但实时通话不受影响，
    *   缺口由参考轨热备补齐）。默认 false = 正常闭麦不录（§3.2）。
+   * @param {boolean} [opts.startMuted] 以闭麦状态启动：不产生任何开麦分段，
+   *   直到用户开麦（修复"入会即闭麦"产生无分片的幽灵分段）。
+   * @param {boolean} [opts.deferOrigin] 延迟设定本地采样原点：start() 只打开设备
+   *   与 worklet（用于入会前验证麦克风），数据丢弃；入会成功后 `setOrigin(idx)`
+   *   把本地索引对齐到房间时间轴（会话域采样位置），从此开始分段/分片/媒体帧。
+   * @param {(s: {present: boolean, sampleIndex: number}) => void} [opts.onInputState]
+   *   输入有/无切换（设备拔出、轨道结束）：无输入期间 worklet 补零，索引保持连续。
+   * @param {(info: {reason: string}) => void} [opts.onTrackEnded] 麦克风轨道结束
    */
   constructor({
     audioContext,
@@ -77,6 +89,10 @@ export class CaptureEngine {
     onSegmentEnd = () => {},
     onBoundary = () => {},
     onOverflow = () => {},
+    onInputState = () => {},
+    onTrackEnded = () => {},
+    startMuted = false,
+    deferOrigin = false,
     clock = { nowMs: () => 0 },
     baseSeq = 0,
     baseRtpTs = 0,
@@ -99,6 +115,20 @@ export class CaptureEngine {
     this._onSegmentEnd = onSegmentEnd;
     this._onBoundary = onBoundary;
     this._onOverflow = onOverflow;
+    this._onInputState = onInputState;
+    this._onTrackEnded = onTrackEnded;
+    this._startMuted = startMuted === true;
+    this._deferOrigin = deferOrigin === true;
+    /** @type {number|null} 本地采样原点（会话域位置）；非延迟模式为 0 */
+    this._originIndex = this._deferOrigin ? null : 0;
+    /** @type {Array<(idx: number) => void>} */
+    this._originWaiters = [];
+    /** @type {MediaStreamAudioSourceNode|null} */
+    this._source = null;
+    /** 前跳指令在途（见 skipAhead） */
+    this._skipping = false;
+    /** @type {Array<(idx: number) => void>} */
+    this._skipWaiters = [];
     this._clock = clock;
     this._baseSeq = baseSeq;
     this._baseRtpTs = baseRtpTs >>> 0;
@@ -136,11 +166,19 @@ export class CaptureEngine {
      */
     this._lastWrittenEnd = null;
 
-    /** 媒体帧组装缓冲（开麦真实音频与闭麦静音帧都装入，保证媒体流连续） */
+    /** 媒体帧组装缓冲（开麦真实音频与闭麦静音都装入，保证帧边界与音频时钟对齐） */
     this._acc = new Int16Array(A.FRAME_SAMPLES_RAW);
     this._accLen = 0;
     /** @type {number|null} 当前组装缓冲首采样的 audio_sample_index */
     this._accStart = null;
+    /** 当前组装帧是否含非闭麦数据（全帧闭麦 → 不上行） */
+    this._accLive = false;
+    /** 实时链路 48k→16k 抽取器（跨帧保持滤波器历史；时间轴不连续时重置） */
+    this._decimator = new Decimator3();
+    /** 自上一次发出媒体帧以来、因闭麦而未上行的连续帧数（随下一帧上报） */
+    this._withheldFrames = 0;
+    /** 累计因闭麦未上行的帧数（诊断） */
+    this.withheldFramesTotal = 0;
   }
 
   /** @returns {Segment[]} 已闭合的分段（按 segmentId 升序） */
@@ -182,21 +220,133 @@ export class CaptureEngine {
     }
     this._stream = stream;
 
-    await this._ctx.audioWorklet.addModule(this._workletUrl);
-    const node = new this._audioWorkletNodeCtor(this._ctx, 'duplex-capture', {
-      numberOfInputs: 1,
-      numberOfOutputs: 0,
-      channelCount: 1,
-    });
-    this._node = node;
+    try {
+      await this._ctx.audioWorklet.addModule(this._workletUrl);
+      const node = new this._audioWorkletNodeCtor(this._ctx, 'duplex-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 0,
+        channelCount: 1,
+        processorOptions: { deferOrigin: this._deferOrigin },
+      });
+      this._node = node;
 
-    node.port.onmessage = (event) => this._onWorkletMessage(event.data);
-    const source = this._ctx.createMediaStreamSource(stream);
-    source.connect(node);
+      node.port.onmessage = (event) => this._onWorkletMessage(event.data);
+      // 以闭麦状态启动：在接入音源之前先让 worklet 进入闭麦（消息按序处理）
+      if (this._startMuted) {
+        this._muted = true;
+        node.port.postMessage({ type: WORKLET_MSG.SET_MUTED, muted: true });
+      }
+      this._connectSource(stream);
+    } catch (e) {
+      // 启动失败：释放自己申请的麦克风，避免占用设备/指示灯常亮
+      if (!this._injectedStream) {
+        for (const track of stream?.getTracks?.() ?? []) track.stop();
+      }
+      this._stream = null;
+      this._node = null;
+      throw e;
+    }
 
     this._started = true;
-    // 启动即开麦：首个分段从 0 开始
-    this._openSegmentAt(0);
+    // 非延迟模式：启动即开麦（startMuted 时不开段），首个分段从 0 开始
+    if (!this._deferOrigin && !this._startMuted) this._openSegmentAt(0);
+  }
+
+  /** @param {MediaStream} stream */
+  _connectSource(stream) {
+    const source = this._ctx.createMediaStreamSource(stream);
+    source.connect(this._node);
+    this._source = source;
+    for (const track of stream.getAudioTracks?.() ?? []) {
+      track.addEventListener?.('ended', () => {
+        if (this._started && this._stream === stream) this._onTrackEnded({ reason: 'track_ended' });
+      });
+    }
+  }
+
+  /** @returns {number} 音频时钟末端（最后一个量子的末端索引） */
+  get audioClockEnd() {
+    return this._lastFrameEnd;
+  }
+
+  /**
+   * 音频时钟前跳（上下文挂起/中断恢复后调用）。
+   *
+   * 挂起期间 worklet 不渲染、索引停走，而房间时间轴仍在前进。若不处理，恢复后的
+   * 本地数据会整体"提前"挂起时长，与参考轨错位。这里：先在实际写入末端封口当前分段，
+   * 再让 worklet 索引前跳等长采样，并在新索引处重新开段（闭麦时不开段）。
+   * 两段之间的空白由参考轨热备兜底，并由调用方记入 capture_gap_events。
+   *
+   * @param {number} samples 跳过的采样数（>0）
+   * @returns {Promise<number>} 前跳后的权威索引
+   */
+  skipAhead(samples) {
+    if (!this._started || this._originIndex === null) return Promise.resolve(this._lastFrameEnd);
+    const n = Math.round(Number(samples) || 0);
+    if (n <= 0) return Promise.resolve(this._lastFrameEnd);
+    if (this._openSegment) this._closeSegmentAt(this._clampToWritten(this._lastFrameEnd));
+    // 跨越空白的未满媒体帧无法连续，丢弃（服务端按 seq 缺口标 loss）
+    this._flushAccumulator();
+    this._skipping = true;
+    return new Promise((resolve) => {
+      this._skipWaiters.push(resolve);
+      this._node.port.postMessage({ type: WORKLET_MSG.SKIP, samples: n });
+    });
+  }
+
+  /** @returns {number|null} 本地采样原点（会话域位置） */
+  get originIndex() {
+    return this._originIndex;
+  }
+
+  /**
+   * 设定本地采样原点（仅 deferOrigin 模式，且只设一次）。
+   * worklet 在下一个量子生效并回报权威索引。
+   * @param {number} sampleIndex 会话域采样位置（≥0 整数）
+   * @returns {Promise<number>} 生效的权威索引
+   */
+  setOrigin(sampleIndex) {
+    if (!this._started) return Promise.reject(new Error('采集未启动'));
+    if (!this._deferOrigin) return Promise.resolve(0);
+    if (this._originIndex !== null) return Promise.resolve(this._originIndex);
+    const idx = Math.max(0, Math.round(Number(sampleIndex) || 0));
+    return new Promise((resolve) => {
+      this._originWaiters.push(resolve);
+      if (this._originWaiters.length === 1) {
+        this._node.port.postMessage({ type: WORKLET_MSG.SET_ORIGIN, sampleIndex: idx });
+      }
+    });
+  }
+
+  /**
+   * 重新打开麦克风（轨道结束/设备切换后恢复采集）。worklet 与采样索引不变：
+   * 中断期间 worklet 补零（由 onInputState 记为缺口），恢复后数据接续。
+   * 注入流模式不支持（所有权归调用方）。
+   * @param {{deviceId?: string|null}} [opts]
+   */
+  async restartInput({ deviceId = this._deviceId } = {}) {
+    if (!this._started) throw new Error('采集未启动');
+    if (this._injectedStream) throw new Error('注入流模式不支持重新打开麦克风');
+    const audio = deviceId
+      ? { ...CAPTURE_CONSTRAINTS, deviceId: { ideal: deviceId } }
+      : CAPTURE_CONSTRAINTS;
+    const stream = await this._mediaDevices.getUserMedia({ audio });
+    try { this._source?.disconnect(); } catch { /* 已断开 */ }
+    for (const track of this._stream?.getTracks() ?? []) track.stop();
+    this._stream = stream;
+    this._deviceId = deviceId || null;   // 之后的自动重连沿用新设备
+    this._connectSource(stream);
+  }
+
+  /** @returns {string} 当前输入设备名（未授权或无轨道时为空串） */
+  get inputLabel() {
+    return this._stream?.getAudioTracks?.()[0]?.label ?? '';
+  }
+
+  /** @returns {string|null} 当前输入设备 deviceId（以浏览器实际打开的为准） */
+  get inputDeviceId() {
+    const t = this._stream?.getAudioTracks?.()[0];
+    return t?.getSettings?.().deviceId ?? this._deviceId;
   }
 
   /**
@@ -246,6 +396,7 @@ export class CaptureEngine {
     this._flushAccumulator();
     try {
       this._node?.port.postMessage({ type: WORKLET_MSG.SET_MUTED, muted: true });
+      this._source?.disconnect();
       this._node?.disconnect();
     } catch {
       // 上下文可能已关闭
@@ -255,6 +406,7 @@ export class CaptureEngine {
       for (const track of this._stream?.getTracks() ?? []) track.stop();
     }
     this._node = null;
+    this._source = null;
     this._stream = null;
   }
 
@@ -291,6 +443,44 @@ export class CaptureEngine {
   _onWorkletMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
 
+    if (msg.type === WORKLET_MSG.ORIGIN) {
+      if (this._originIndex !== null) return;
+      const idx = msg.sampleIndex;
+      this._originIndex = idx;
+      this._lastFrameEnd = idx;
+      // 以 worklet 的权威静音态决定原点处是否开段（在途的切换随后以 BOUNDARY 到达）
+      if (msg.muted === true) {
+        this._lastBoundaryIndex = idx;
+        this._onBoundary({ muted: true, sampleIndex: idx, atMonoMs: this._clock.nowMs() });
+      } else {
+        this._openSegmentAt(idx);
+      }
+      const waiters = this._originWaiters;
+      this._originWaiters = [];
+      for (const w of waiters) w(idx);
+      return;
+    }
+
+    if (msg.type === WORKLET_MSG.SKIPPED) {
+      this._skipping = false;
+      this._lastFrameEnd = msg.sampleIndex;
+      this._lastBoundaryIndex = msg.sampleIndex;
+      if (!this._muted && !this._localOnly && msg.muted !== true) this._openSegmentAt(msg.sampleIndex);
+      const waiters = this._skipWaiters;
+      this._skipWaiters = [];
+      for (const w of waiters) w(msg.sampleIndex);
+      return;
+    }
+
+    if (msg.type === WORKLET_MSG.INPUT_STATE) {
+      if (this._originIndex === null) return;
+      this._onInputState({ present: msg.present === true, sampleIndex: msg.sampleIndex });
+      return;
+    }
+
+    // 原点未定（deferOrigin 入会前）：边界与数据均无时间轴意义，丢弃
+    if (this._originIndex === null) return;
+
     if (msg.type === WORKLET_MSG.BOUNDARY) {
       // 边界以 worklet 回报的 audio_sample_index 为权威（方案 §3.2 L-a）
       this._lastBoundaryIndex = msg.sampleIndex;
@@ -306,22 +496,27 @@ export class CaptureEngine {
       } else {
         this._openSegmentAt(msg.sampleIndex);
       }
-      // 注意：不再在此清空媒体帧组装缓冲——闭麦期间 worklet 持续推送静音帧，
-      // 媒体流必须保持连续（参考轨 loss_mask=0）；清空会制造 seq 缺口被误标为网络丢包。
+      // 注意：不在此清空媒体帧组装缓冲——帧边界须与音频时钟对齐；闭麦期间的整帧
+      // 由 _accumulate 按 silent 标记扣下不发，并以 mutedFrames 告知服务端。
       return;
     }
 
     if (msg.type === WORKLET_MSG.FRAME) {
       const { samples, startSampleIndex } = msg;
+      if (this._skipping) return;   // 前跳指令在途：旧索引的残余量子丢弃
       // 音频时钟末端（含在途未满帧数据）：stop() 封口分段的回退边界
       this._lastFrameEnd = startSampleIndex + samples.length;
       // 闭麦：worklet 推静音帧 → 本地不写（§3.2），但媒体帧照发（参考轨连续）；
       // 硬上限 localOnly：worklet 推真实音频（forceCapture）→ 本地仍不写，媒体帧兜底。
-      if (!this._muted) {
+      // 只写入"已开段且位于段内"的数据：开麦指令在途期间到达的旧静音帧
+      // （索引早于新段起点）不得写入，否则分片会早于分段起点（I5）。
+      const seg = this._openSegment;
+      if (!this._muted && seg && startSampleIndex >= seg.audioSampleIndexStart) {
         this._onSamples(samples, startSampleIndex);
         this._lastWrittenEnd = startSampleIndex + samples.length;
       }
-      this._accumulate(samples, startSampleIndex);
+      // silent 缺省（旧 worklet / 测试桩）视为有效数据：照常上行
+      this._accumulate(samples, startSampleIndex, msg.silent === true);
     }
   }
 
@@ -329,8 +524,9 @@ export class CaptureEngine {
    * 把量子数据装入 960 采样帧缓冲并按需发出媒体帧。
    * @param {Int16Array} samples
    * @param {number} startSampleIndex
+   * @param {boolean} [silent] 本量子为闭麦静音
    */
-  _accumulate(samples, startSampleIndex) {
+  _accumulate(samples, startSampleIndex, silent = false) {
     let offset = 0;
     while (offset < samples.length) {
       // 新帧起点必须在**每次**开始攒帧时设置：帧可能在量子中途填满
@@ -340,11 +536,22 @@ export class CaptureEngine {
       const n = Math.min(A.FRAME_SAMPLES_RAW - this._accLen, samples.length - offset);
       this._acc.set(samples.subarray(offset, offset + n), this._accLen);
       this._accLen += n;
+      if (!silent) this._accLive = true;
       offset += n;
       if (this._accLen === A.FRAME_SAMPLES_RAW) {
-        this._emitMediaFrame(this._accStart);
+        // 每个完整帧都过抽取器（含扣下的闭麦帧）：滤波器历史随音频时钟连续，
+        // 恢复上行时不会带入闭麦前的旧尾音
+        const live = this._decimator.process(this._acc);
+        if (this._accLive) {
+          this._emitMediaFrame(this._accStart, live);
+        } else {
+          // 整帧都在闭麦区间：不上行，只计数（随下一个上行帧告知服务端）
+          this._withheldFrames += 1;
+          this.withheldFramesTotal += 1;
+        }
         this._accLen = 0;
         this._accStart = null;
+        this._accLive = false;
       }
     }
   }
@@ -356,37 +563,55 @@ export class CaptureEngine {
   _flushAccumulator() {
     this._accLen = 0;
     this._accStart = null;
+    this._accLive = false;
+    this._decimator.reset();
+    // 时间轴不连续（前跳/停止）：此前未上行的闭麦帧不再与下一帧相邻，
+    // 不能再声明为闭麦——该区间由服务端按缺口处理
+    this._withheldFrames = 0;
   }
 
   /**
    * 发出一个媒体帧。
    *
-   * `seq` / `rtpTs` 由 `startSampleIndex`（本地音频时钟）推导，**不是**由已发帧数递增。
+   * `seq` / `rtpTs` 由 `startSampleIndex`（本地 48k 音频时钟）推导，**不是**由已发帧数递增。
    * 这样闭麦期间时间线仍与音频时钟对齐：服务端按 rtpDelta 定位时，
-   * 闭麦区间会落在正确的位置并被标为空洞，而不是把后续音频整体前移。
+   * 闭麦区间会落在正确的位置，而不是把后续音频整体前移。
    *
-   * @param {number} startSampleIndex
+   * `rtpTs` 为 **16k 时钟**（与载荷采样率一致，RTP 惯例）：floor(48k 索引 / 3)。
+   * 连续帧的 48k 起点相差 960，floor 后恰好相差 320，不累积误差。
+   *
+   * @param {number} startSampleIndex 本帧首采样的 48k 本地索引
+   * @param {Int16Array} live16k 抽取后的 16k 载荷（320 采样）
    */
-  _emitMediaFrame(startSampleIndex) {
+  _emitMediaFrame(startSampleIndex, live16k) {
     const frameNo = Math.floor(startSampleIndex / A.FRAME_SAMPLES_RAW);
+    const mutedFrames = this._withheldFrames;
+    this._withheldFrames = 0;
     this._onMediaFrame({
       seq: this._baseSeq + frameNo,
-      rtpTs: (this._baseRtpTs + startSampleIndex) >>> 0,
-      samples: this._acc.slice(),
+      rtpTs: (this._baseRtpTs + Math.floor(startSampleIndex / DECIMATION_FACTOR)) >>> 0,
+      samples: live16k,
+      sampleRate: A.LIVE_SAMPLE_RATE,
       plc: false,
       startSampleIndex,
+      endSampleIndex: startSampleIndex + A.FRAME_SAMPLES_RAW,
+      // 紧邻本帧之前、因闭麦未上行的帧数（0 = 无）
+      mutedFrames,
     });
   }
 
   /**
    * 把边界索引收敛到"实际写入本地"的末端（见 `_lastWrittenEnd`）。
-   * 从未写入过任何采样时原样返回（由 `_closeSegmentAt` 按 0 长度丢弃）。
+   * 本段从未写入过任何采样时返回段起点（由 `_closeSegmentAt` 按 0 长度丢弃）。
    * @param {number} index
    * @returns {number}
    */
   _clampToWritten(index) {
-    if (this._lastWrittenEnd === null) return index;
-    return Math.min(index, this._lastWrittenEnd);
+    const start = this._openSegment?.audioSampleIndexStart ?? 0;
+    // 本段内从未写入任何采样（如入会即闭麦）→ 收敛到段起点，按 0 长度丢弃，
+    // 杜绝"声明了分段却没有任何分片"的幽灵分段（会话将永远等不齐尾块）。
+    if (this._lastWrittenEnd === null || this._lastWrittenEnd <= start) return start;
+    return Math.max(start, Math.min(index, this._lastWrittenEnd));
   }
 
   /** @param {number} sampleIndex */

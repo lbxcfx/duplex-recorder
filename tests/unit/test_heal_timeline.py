@@ -176,18 +176,18 @@ def test_pin_length():
 
 
 def test_paste_back_drift_inverse():
-    """drift 逆映射：30ppm 漂移在 30s 末端修正 ~43 采样。"""
+    """drift 逆映射：t = (pos + b0) / (1 − drift)（与 align 约定 offset(t)=b0+d·t 互逆）。"""
     total = SR * 30
     n = SR * 29
     seg = {"segment": {"segment_id": 1, "audio_sample_index_start": 0,
                        "audio_sample_index_end": n},
            "samples": np.zeros(n, dtype=np.int16)}
-    # 在本地位置 u0 放一个脉冲，会话域应落在 (u0+b0)/(1+drift)
+    # 在本地位置 u0 放一个脉冲，会话域应落在 (u0+b0)/(1−drift)
     u0 = SR * 28
     seg["samples"][u0] = 10000
     al = AlignResult(offset_samples=480, drift_ppm=30.0,
                      align_method="xcorr_high", confidence="high")
     out = paste_back([seg], [al], total, SR)
-    expect = (u0 + 480) / (1 + 30e-6)
+    expect = (u0 + 480) / (1 - 30e-6)
     peak = int(np.argmax(np.abs(out)))
     assert abs(peak - expect) < 2

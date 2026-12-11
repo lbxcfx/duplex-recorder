@@ -5,8 +5,9 @@
  * 本模块负责：汇总服务端状态 + 断言六条不变量。任一不变量违反即抛错，
  * 拒绝产出 manifest——宁可不产出，也不让流水线在错误前提下运行。
  */
+import { createHash } from 'node:crypto';
 import {
-  A, SESSION, refSamplesRaw, targetSamples16k, maskLength,
+  A, SESSION, refSamples, targetSamples, maskLength, MANIFEST_SCHEMA_VERSION,
 } from '../../../contracts/index.js';
 
 export class ManifestInvariantError extends Error {
@@ -100,6 +101,33 @@ export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
 }
 
 /**
+ * @param {string} sessionId
+ * @param {string|undefined} identity
+ * @returns {string|null}
+ */
+export function personIdOf(sessionId, identity) {
+  if (typeof identity !== 'string' || identity.length === 0) return null;
+  const m = /^u_(usr_\d+)(?:_|$)/.exec(identity);
+  const key = m ? m[1] : identity;
+  return `p_${createHash('sha256').update(`${sessionId}:${key}`).digest('hex').slice(0, 12)}`;
+}
+
+/**
+ * 该说话人是否开过麦（声明过开麦分段或有到账分片）。
+ *
+ * 全程未开麦的参会人**不录制**：客户端闭麦不上行媒体帧、不产出本地分片，
+ * 服务端不为其落参考轨，manifest 与交付物也不包含其轨道（只在
+ * `skipped_speakers` 里留名备查）。有分片却无分段属于数据不一致，
+ * 仍按"开过麦"纳入，交给不变量 I5 拦截，绝不静默丢数据。
+ * @param {object} meta speakerMeta 条目
+ * @param {Array<object>} [chunks] 该说话人已到账分片
+ * @returns {boolean}
+ */
+export function hasOpenedMic(meta, chunks = []) {
+  return (meta?.recording_segments ?? []).length > 0 || chunks.length > 0;
+}
+
+/**
  * 断言 manifest 六条不变量（方案 v3.0 §2.2）。
  * @param {object} m
  */
@@ -120,15 +148,20 @@ export function assertManifestInvariants(m) {
     }
   }
 
-  // 2. target_samples_16k === round(D × 16000 / 1000)
-  const expectN = targetSamples16k(m.duration_ms);
-  if (m.target_samples_16k !== expectN) {
-    problems.push(['I2', `target_samples_16k=${m.target_samples_16k} 应为 ${expectN}`]);
+  // 2. target_samples === round(D × 48000 / 1000)（交付轨，方案 v3.1）
+  const expectN = targetSamples(m.duration_ms);
+  if (m.target_samples !== expectN) {
+    problems.push(['I2', `target_samples=${m.target_samples} 应为 ${expectN}`]);
   }
 
-  const expectRef = refSamplesRaw(m.duration_ms);
+  const expectRef = refSamples(m.duration_ms);   // 参考轨 16k
   for (const sp of m.speakers ?? []) {
-    // 3. 每名说话人 ref_parts 采样点数之和 === round(D × 48000 / 1000)
+    // 3. 每名说话人 ref_parts 采样点数之和 === round(D × 16000 / 1000)，且均为 16k
+    for (const p of sp.ref_parts ?? []) {
+      if (p.sample_rate !== A.LIVE_SAMPLE_RATE) {
+        problems.push(['I3', `${sp.speaker_id} part${p.part} sample_rate=${p.sample_rate} 应为 ${A.LIVE_SAMPLE_RATE}`]);
+      }
+    }
     const refSum = (sp.ref_parts ?? []).reduce((a, p) => a + p.sample_count, 0);
     if (refSum !== expectRef) {
       problems.push(['I3', `${sp.speaker_id} 参考轨采样点数之和 ${refSum} 应为 ${expectRef}`]);
@@ -247,7 +280,17 @@ export class ManifestBuilder {
 
     /** @type {Array<object>} */
     const speakers = [];
+    /** @type {Array<{speaker_id: string, person_id: string|null, reason: string}>} */
+    const skipped = [];
     for (const meta of speakerMeta) {
+      if (!hasOpenedMic(meta, chunkIndex.get(meta.speaker_id) ?? [])) {
+        skipped.push({
+          speaker_id: meta.speaker_id,
+          person_id: personIdOf(session.sessionId, meta.identity),
+          reason: 'never_unmuted',
+        });
+        continue;
+      }
       let localChunks = (chunkIndex.get(meta.speaker_id) ?? []).map((c) => ({
         segment_id: c.segment_id,
         chunk_index: c.chunk_index,
@@ -270,6 +313,9 @@ export class ManifestBuilder {
       speakers.push({
         speaker_id: meta.speaker_id,
         identity: meta.identity,
+        // 同一账号多次入会（刷新/断线重进）产生多条 speaker_id；person_id 把它们归为同一人。
+        // 取会话内假名（session + 账号的哈希），交付物不暴露账号 ID，跨会话不可关联。
+        person_id: personIdOf(session.sessionId, meta.identity),
         role: meta.role ?? 'speaker',
         gender: meta.gender ?? null,
         age_group: meta.age_group ?? null,
@@ -287,6 +333,14 @@ export class ManifestBuilder {
         recording_segments: recordingSegments,
         mute_events: meta.mute_events ?? [],
         buffer_overflow_events: meta.buffer_overflow_events ?? [],
+        // 采集中断（AudioContext 挂起 / 设备无输入）区间：本地轨在此为补零，由参考轨热备兜底
+        capture_gap_events: Array.isArray(meta.capture_gap_events) ? meta.capture_gap_events : [],
+        // 设备实际采样率（≠48000 表示客户端做过重采样，质检须标注）
+        capture_sample_rate_hz: Number.isFinite(meta.capture_sample_rate_hz) ? meta.capture_sample_rate_hz : 48000,
+        // 会中更换麦克风（话筒菜单切换）：入会时的设备名 + 每次切换的采样位置与新旧设备名。
+        // 设备名可能含个人信息（如"张三的 AirPods"），只留在 manifest（内部），不进交付标注。
+        mic_device_label: typeof meta.mic_device_label === 'string' ? meta.mic_device_label : null,
+        device_switch_events: Array.isArray(meta.device_switch_events) ? meta.device_switch_events : [],
         local_chunks: localChunks,
         ref_parts: refParts,
       });
@@ -294,7 +348,7 @@ export class ManifestBuilder {
 
     /** @type {object} */
     const manifest = {
-      schema_version: '1.0',
+      schema_version: MANIFEST_SCHEMA_VERSION,
       session_id: session.sessionId,
       topic: session.topic,
       topic_prompt: session.topicPrompt,
@@ -304,7 +358,9 @@ export class ManifestBuilder {
       t0_mono_ms: tl.t0MonoMs,
       t_end_mono_ms: tl.tEndMonoMs,
       duration_ms: tl.durationMs,
-      target_samples_16k: tl.targetSamples16k,
+      target_samples: tl.targetSamples,
+      sample_rate: A.OUT_SAMPLE_RATE,
+      ref_sample_rate: A.LIVE_SAMPLE_RATE,
       anchor_mode: 'arrival',
       /**
        * 方案 §3.4.3 ⑥：录制期在线未失联真人跌破 2 人的时长（毫秒）。
@@ -315,6 +371,8 @@ export class ManifestBuilder {
       online_below_floor_ms: Math.round(floorStats.totalMs),
       online_below_floor_max_streak_ms: Math.round(floorStats.maxStreakMs),
       speakers,
+      // 全程未开麦、未录制的参会人（不进交付物；仅供运维核对人数）
+      skipped_speakers: skipped,
       recorder: this._recorders
         ? this._recorders.recorderInfo(session.sessionId)
         : { leader_identity: null, parts: [], switchovers: [] },

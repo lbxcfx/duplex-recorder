@@ -17,9 +17,21 @@ import {
   SPEECH_INDICATOR_DB, SPEECH_INDICATOR_RELEASE_MS,
 } from '../src/client/ui/devicetest.js';
 import { CaptureEngine, CAPTURE_CONSTRAINTS } from '../src/client/capture/capture.js';
-import { ChunkAssembler, ChunkBuffer } from '../src/client/chunker/buffer.js';
-import { IndexedDbChunkStore } from '../src/client/chunker/store.js';
-import { ChunkUploader } from '../src/client/chunker/uploader.js';
+import { ChunkAssembler, ChunkBuffer, BufferOverflowError } from '../src/client/chunker/buffer.js';
+import { IndexedDbChunkStore, InMemoryChunkStore } from '../src/client/chunker/store.js';
+import {
+  ChunkUploader, UploadAuthError, settleBackoffMs,
+} from '../src/client/chunker/uploader.js';
+import { snapshotSegments, resumeLeftover } from '../src/client/chunker/recovery.js';
+import {
+  newAttemptId, buildParticipantIds, dbNameFor, DB_REGISTRY_KEY,
+  registryAdd, registryRemove, leftoverCandidates, STALE_MS,
+} from '../src/client/session/attempt.js';
+import { RoomSocket } from '../src/client/net/room-socket.js';
+import { parseDownlinkFrame, DOWNLINK } from '../src/client/playback/jitter.js';
+import {
+  micIconSvg, micLevelFromDb, MicLevelSmoother, MIC_SPEAKING_LEVEL,
+} from '../src/client/ui/micicon.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,9 +50,9 @@ let pendingMeeting = null;
 
 /**
  * 设备后缀：同一账号允许电脑 + 手机同时入会（各自独立说话人轨道）。
- * identity = u_<userId>_<deviceSuffix>，speakerId = spk_<num>_<deviceSuffix>。
- * 每浏览器实例持久化一份（localStorage），刷新/重进不变 → 断点续传与
- * 幂等重放仍命中同一 speaker；会议列表按 u_<userId> 前缀匹配不受影响。
+ * identity = u_<userId>_<deviceSuffix>_<attempt>，speakerId = spk_<num>_<deviceSuffix>_<attempt>。
+ * 每次入会生成新 attempt（见 src/client/session/attempt.js）：刷新/重进不会与
+ * 上一次的分片 key 冲突；上一次的残留数据由启动续传独立收尾。
  */
 function deviceSuffix() {
   let s = localStorage.getItem('duplex.device');
@@ -77,17 +89,23 @@ const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
 let flow = new UiFlow({ clock: { nowMs: () => performance.now() } });
 /** @type {CaptureEngine|null} */
 let capture = null;
-/** @type {AudioContext|null} */
+/** @type {AudioContext|null} 采集上下文（48k；与播放上下文完全隔离） */
 let audioCtx = null;
-/** @type {WebSocket|null} */
-let ws = null;
+/** @type {RoomSocket|null} */
+let roomSocket = null;
 /** @type {ChunkAssembler|null} */
 let assembler = null;
 /** @type {ChunkBuffer|null} */
 let buffer = null;
+/** @type {any} 当前 attempt 的分片存储（IndexedDB；不可用时降级内存） */
+let chunkStore = null;
+let dbName = '';
+let attemptId = '';
 let sessionId = '';
 let speakerId = '';
 let identity = '';
+/** 是否会议预定人（主持人）：仅主持人可"结束会议" */
+let isOwner = false;
 let joinedAtMonoMs = 0;
 let rttSamples = [];
 /**
@@ -96,13 +114,24 @@ let rttSamples = [];
  */
 let boundaryEvents = [];
 let overflowEvents = [];
+/** 采集缺口（无输入 / 上下文挂起）：进元数据 capture_gap_events */
+let captureGapEvents = [];
+/** 会中更换麦克风（话筒菜单 / 自动重连到其他设备）：进元数据 device_switch_events */
+let deviceSwitchEvents = [];
+/** 入会时实际打开的麦克风名（仅进 manifest，不进交付物） */
+let micLabelAtJoin = null;
+/** @type {Map<string, {reason: string, audio_sample_index: number, wall_ms: number, pc: number}>} */
+const openGaps = new Map();
 let pendingMuteClick = null;
 let clockJumpDetected = false;
 let clockBaseOffset = null;
 let elapsedTimer = null;
 let pingTimer = null;
 let uploadTimer = null;
+let snapshotTimer = null;
 let settling = false;
+/** pagehide 已封口采集（bfcache 恢复时须整页重载） */
+let unloadSealed = false;
 /** @type {ChunkUploader|null} */
 let activeUploader = null;
 let bgUploading = false;
@@ -111,20 +140,63 @@ let wakeLock = null;
 let localRecordingStopped = false;
 let overflowStartIndex = null;
 let lastBoundarySeen = 0;
+/** 未完成的分片落盘（结算前必须全部等待，审查 S3） */
+const pendingPuts = new Set();
+/** 收听他人：独立播放上下文，绝不接入采集链路 */
+let playCtx = null;
+let playNode = null;
+let playGain = null;
+let listening = true;
+let selectedSinkId = '';
+/** 采集上下文实际采样率（≠48000 时 worklet 换算到 48k） */
+let captureRateHz = A.RAW_SAMPLE_RATE;
+/** @type {{pc: number}|null} 采集上下文挂起起点 */
+let suspendedAt = null;
+let restartingInput = false;
 /** identity → 是否闭麦（会中成员头像角标） */
 const mutedMap = new Map();
+/** 会中横幅：key → 文案（多条并存） */
+const banners = new Map();
 /** 入会时是否开麦（加入弹窗勾选项） */
 let joinMicOn = true;
 /** 会中展示名（加入弹窗可改） */
 let roomDisplayName = '';
 
-function resetAttempt() {
-  flow = new UiFlow({ clock: { nowMs: () => performance.now() } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 释放本场所有资源（采集、WS、播放、定时器）。可重复调用。
+ * WS 必须真正关闭——否则服务端仍判在线，旧连接的 t-end 还会误触发新一场的结算（审查 M1）。
+ */
+function teardownSession() {
+  for (const t of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(t);
+  elapsedTimer = null;
+  pingTimer = null;
+  uploadTimer = null;
+  snapshotTimer = null;
+  stopSpeechIndicator();
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
+  capture?.stop().catch(() => {});
   capture = null;
+  if (audioCtx) {
+    audioCtx.onstatechange = null;
+    audioCtx.close().catch(() => {});
+  }
   audioCtx = null;
-  ws = null;
+  roomSocket?.close();
+  roomSocket = null;
+  stopPlayback();
+}
+
+function resetAttempt() {
+  teardownSession();
+  flow = new UiFlow({ clock: { nowMs: () => performance.now() } });
   assembler = null;
   buffer = null;
+  chunkStore = null;
+  dbName = '';
+  attemptId = '';
   sessionId = '';
   speakerId = '';
   identity = '';
@@ -132,25 +204,42 @@ function resetAttempt() {
   rttSamples = [];
   boundaryEvents = [];
   overflowEvents = [];
+  captureGapEvents = [];
+  deviceSwitchEvents = [];
+  micLabelAtJoin = null;
+  openGaps.clear();
   pendingMuteClick = null;
   clockJumpDetected = false;
   clockBaseOffset = null;
-  clearInterval(elapsedTimer);
-  clearInterval(pingTimer);
-  clearInterval(uploadTimer);
-  stopSpeechIndicator();
   settling = false;
   activeUploader = null;
   bgUploading = false;
   localRecordingStopped = false;
   overflowStartIndex = null;
   lastBoundarySeen = 0;
+  pendingPuts.clear();
+  suspendedAt = null;
+  restartingInput = false;
+  captureRateHz = A.RAW_SAMPLE_RATE;
   mutedMap.clear();
-  $('room-banner').hidden = true;
-  $('room-banner').textContent = '';
+  banners.clear();
+  renderBanner();
   $('btn-mute').disabled = false;
   $('btn-end').disabled = false;
+  $('btn-leave').disabled = false;
   $('members-panel').hidden = true;
+}
+
+/** @param {string} key @param {string|null} text null 表示移除 */
+function setBanner(key, text) {
+  if (text) banners.set(key, text);
+  else banners.delete(key);
+  renderBanner();
+}
+function renderBanner() {
+  const el = $('room-banner');
+  el.hidden = banners.size === 0;
+  el.textContent = [...banners.values()].join('\n');
 }
 
 // ───────────────────────── 视图与提示 ─────────────────────────
@@ -177,22 +266,7 @@ function toast(msg, ms = 2600) {
 function fail(reason) {
   $('failed-reason').textContent = reason;
   showView('view-failed');
-  cleanupMedia();
-}
-
-function cleanupMedia() {
-  clearInterval(elapsedTimer);
-  clearInterval(pingTimer);
-  clearInterval(uploadTimer);
-  stopSpeechIndicator();
-  wakeLock?.release().catch(() => {});
-  wakeLock = null;
-  capture?.stop().catch(() => {});
-  capture = null;
-  audioCtx?.close().catch(() => {});
-  audioCtx = null;
-  try { ws?.close(); } catch { /* 已关闭 */ }
-  ws = null;
+  teardownSession();
 }
 
 // ───────────────────────── 网络 ─────────────────────────
@@ -335,6 +409,10 @@ function enterHome() {
   $('rail-name').title = authUser.display_name;
   showView('view-home');
   refreshMeetings();
+  // 续传上次未完成的录音（刷新/崩溃/结算中断）；稍后再扫一次，
+  // 覆盖"刚刷新、旧快照心跳尚未过期"的情况
+  resumeLeftovers();
+  setTimeout(resumeLeftovers, STALE_MS + 5000);
 }
 
 const STATE_LABEL = {
@@ -426,7 +504,9 @@ $('btn-do-schedule').addEventListener('click', async () => {
 });
 
 function showScheduled(m) {
-  pendingMeeting = { code: m.meeting_code, sessionId: m.session_id, topic: m.topic, language: m.language };
+  pendingMeeting = {
+    code: m.meeting_code, sessionId: m.session_id, topic: m.topic, language: m.language, isOwner: true,
+  };
   $('scheduled-topic').textContent = m.topic;
   $('scheduled-code').textContent = formatCode(m.meeting_code);
   openModal('modal-scheduled');
@@ -483,7 +563,10 @@ async function startJoin(code) {
     if (m.state !== 'CREATED' && m.state !== 'RECORDING') {
       throw new Error(`会议${STATE_LABEL[m.state] ?? m.state}，无法加入`);
     }
-    pendingMeeting = { code: m.meeting_code, sessionId: m.session_id, topic: m.topic, language: m.language };
+    pendingMeeting = {
+      code: m.meeting_code, sessionId: m.session_id, topic: m.topic, language: m.language,
+      isOwner: m.is_owner === true,
+    };
     roomDisplayName = ($('join-name').value.trim() || defaultRoomName()).slice(0, 32);
     joinMicOn = $('join-mic').checked;
     closeModal('modal-join');
@@ -498,13 +581,20 @@ async function startJoin(code) {
 
 // ───────────────────────── 会前设备检测 ─────────────────────────
 
+/**
+ * 生成新的入会 attempt：identity / speakerId 带 attempt 后缀（假名，不含个人信息）。
+ * 每次（重新）入会都换新 attempt，避免与上一次的分片/在线状态冲突（审查 C2）。
+ */
+function newAttempt() {
+  attemptId = newAttemptId();
+  ({ identity, speakerId } = buildParticipantIds(authUser.user_id, DEVICE_SUFFIX, attemptId));
+}
+
 function beginPrejoin() {
   resetAttempt();
   sessionId = pendingMeeting.sessionId;
-  // 门户身份：usr_xxxxxx → identity u_usr_xxxxxx_<设备后缀> / speaker spk_xxxxxx_<设备后缀>
-  // （假名，不含个人信息；设备后缀让同账号电脑+手机同时入会不撞 identity）
-  identity = `u_${authUser.user_id}_${DEVICE_SUFFIX}`;
-  speakerId = `spk_${authUser.user_id.replace(/^usr_/, '')}_${DEVICE_SUFFIX}`;
+  isOwner = pendingMeeting.isOwner === true;
+  newAttempt();
   flow.login({
     nickname: roomDisplayName || authUser.display_name,
     language: authUser.language ?? 'de',
@@ -893,6 +983,10 @@ $('btn-selfcheck').addEventListener('click', async () => {
     $('selfcheck-error').textContent = gate.reasons.join('；');
     return;
   }
+  // iOS/Safari：AudioContext 必须在用户手势的同步段内创建并 resume，
+  // 否则多次 await 之后再创建可能永远处于 suspended（审查 S1）。
+  const ctxs = createRoomContexts();
+  selectedSinkId = $('sel-output').value || '';
   await stopSpeakerTest();
   await stopMicTest();
   selectedMicId = $('sel-input').value || selectedMicId;
@@ -905,20 +999,77 @@ $('btn-selfcheck').addEventListener('click', async () => {
     flow.applySelfCheck({ passed: true, blockers: [], warnings: [], detail: {} });
   }
   try {
-    await enterRoom();
+    await enterRoom(ctxs);
   } catch (e) {
-    $('selfcheck-error').textContent = e.message;
+    // 任何一步失败都完整回滚：关 WS（服务端判离场）、停麦克风、关上下文、清定时器，
+    // 并丢弃尚无数据的本地库；换新 attempt，避免重试时撞上服务端尚未判离的旧 identity。
+    teardownSession();
+    try { ctxs.cap?.close(); } catch { /* 已关闭 */ }
+    try { ctxs.play?.close(); } catch { /* 已关闭 */ }
+    await discardEmptyAttemptStore();
+    if (e?.status === 401) return;   // 令牌失效：api() 已切回登录页
+    newAttempt();
+    flow = new UiFlow({ clock: { nowMs: () => performance.now() } });
+    flow.login({
+      nickname: roomDisplayName || authUser.display_name,
+      language: authUser.language ?? 'de',
+      gender: authUser.gender ?? 'other',
+      ageGroup: authUser.age_group ?? '18-30',
+      environment: authUser.environment ?? 'indoor',
+    });
+    showView('view-prejoin');
+    $('selfcheck-error').textContent = friendlyMediaError(e);
     $('selfcheck-status').textContent = '';
     updatePrejoinGate();
   }
 });
 
+/**
+ * 在用户手势内同步创建采集/播放两个上下文。
+ * @returns {{cap: AudioContext, play: AudioContext|null}}
+ */
+function createRoomContexts() {
+  let cap;
+  try {
+    cap = new AudioContext({ sampleRate: A.RAW_SAMPLE_RATE, latencyHint: 'interactive' });
+  } catch {
+    cap = new AudioContext();   // 不支持指定采样率：由 worklet 换算到 48k
+  }
+  cap.resume().catch(() => {});
+  let play = null;
+  try {
+    play = new AudioContext({ latencyHint: 'interactive' });
+    play.resume().catch(() => {});
+  } catch {
+    play = null;   // 收听不可用不影响录制
+  }
+  return { cap, play };
+}
+
+/** 把 getUserMedia / 入会异常翻译成可操作的提示。 */
+function friendlyMediaError(e) {
+  switch (e?.name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return '麦克风权限被拒绝：请在浏览器地址栏允许使用麦克风后重试。';
+    case 'NotFoundError':
+    case 'OverconstrainedError':
+      return '找不到可用的麦克风：请连接麦克风后重新检测。';
+    case 'NotReadableError':
+      return '麦克风被其他程序占用：请关闭占用麦克风的软件后重试。';
+    default:
+      return e?.message ?? String(e);
+  }
+}
+
 // ───────────────────────── 会中 ─────────────────────────
 
 const AVATAR_COLORS = ['#006eff', '#7b61ff', '#00b2a9', '#ff8800', '#f54a45', '#34c759', '#d4539e', '#5b6b8c'];
 function avatarColor(id) {
-  let h = 0;
-  for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  // FNV-1a + 末尾混合：相近的 identity（只差后缀）也能分到不同颜色
+  let h = 0x811c9dc5;
+  for (const ch of String(id)) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193) >>> 0;
+  h ^= h >>> 15; h = Math.imul(h, 0x2c1b3c6d) >>> 0; h ^= h >>> 12;
   return AVATAR_COLORS[h % AVATAR_COLORS.length];
 }
 
@@ -928,7 +1079,16 @@ function fmtClock(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-async function enterRoom() {
+/**
+ * 入会。顺序是稳健性的关键（审查 M1）：
+ *   ① 查会议状态 → ② 打开本地存储 → ③ 打开麦克风/采集上下文（48k 或 worklet 换算）
+ *   → ④ 收听上下文 → ⑤ 首名成员开始录制（并发 409 视为成功，审查 S4）
+ *   → ⑥ WS 入会 → ⑦ 把本地采样原点对齐到房间时间轴 → ⑧ 进入会中界面。
+ * 设备问题在 ③ 暴露时，服务端尚无任何状态变化；任一步失败由调用方整体回滚。
+ * @param {{cap: AudioContext, play: AudioContext|null}} ctxs
+ */
+async function enterRoom({ cap, play }) {
+  audioCtx = cap;
   let snap;
   try {
     snap = await api(`/api/session/${sessionId}`);
@@ -938,122 +1098,192 @@ async function enterRoom() {
     }
     throw e;
   }
-  // 首名成员负责开始录制（CREATED → RECORDING）；其余成员加入进行中的场次
-  if (snap.state === 'CREATED') {
-    await api(`/api/session/${sessionId}/start`, 'POST', {});
-  } else if (snap.state !== 'RECORDING') {
-    throw new Error(`会议状态 ${snap.state} 不可加入`);
+  if (snap.state !== 'CREATED' && snap.state !== 'RECORDING') {
+    throw new Error(`会议${STATE_LABEL[snap.state] ?? snap.state}，无法加入`);
   }
 
-  const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
-    + `/api/ws?session=${encodeURIComponent(sessionId)}&identity=${encodeURIComponent(identity)}`
-    + `&kind=standard&speaker=${encodeURIComponent(speakerId)}`
-    + `&token=${encodeURIComponent(authToken ?? '')}&name=${encodeURIComponent(roomDisplayName)}`;
-  ws = new WebSocket(wsUrl);
-  ws.binaryType = 'arraybuffer';
+  // ② 本地存储（每个 attempt 一个库）
+  await openAttemptStore();
 
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error('WebSocket 连接失败')), { once: true });
-  });
+  // ③ 采集（入会前即打开设备；原点未定前数据丢弃）
+  await withTimeout(audioCtx.resume(), 4000).catch(() => {});
+  if (audioCtx.state !== 'running') {
+    throw new Error('音频设备未能启动：请点击页面任意位置后重新点击"入会"。');
+  }
+  await startCapture();
 
-  await new Promise((resolve, reject) => {
-    const onMsg = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.t === 'joined') {
-        ws.removeEventListener('message', onMsg);
-        joinedAtMonoMs = performance.now();
-        resolve(msg);
-      } else if (msg.t === 'error') {
-        ws.removeEventListener('message', onMsg);
-        reject(new Error(msg.message));
-      }
-    };
-    ws.addEventListener('message', onMsg);
-  });
+  // ④ 收听他人（失败不影响录制）
+  if (play) await startPlayback(play);
 
-  let lastPingAt = 0;
-  ws.addEventListener('message', (ev) => {
-    if (typeof ev.data !== 'string') return;
-    const msg = JSON.parse(ev.data);
-    if (msg.t === 'state') {
-      $('room-state').textContent = STATE_LABEL[msg.state] ?? msg.state;
-      if (msg.state === 'UPLOADING' || msg.state === 'CLOSED') settle();
-    } else if (msg.t === 't-end') {
-      settle();
-    } else if (msg.t === 'pong') {
-      const rtt = performance.now() - lastPingAt;
-      rttSamples.push(rtt);
-      flow.setRtt(rtt);
-      $('room-rtt').textContent = rtt.toFixed(0);
-      $('room-net').classList.toggle('warn', rtt > RTT.WARN_MS);
-    } else if (msg.t === 'peer-joined' || msg.t === 'peer-left') {
-      refreshPeers();
-    } else if (msg.t === 'track-muted' || msg.t === 'track-unmuted') {
-      mutedMap.set(msg.identity, msg.t === 'track-muted');
-      renderMembers();
+  // ⑤ 开始录制
+  if (snap.state === 'CREATED') {
+    try {
+      await api(`/api/session/${sessionId}/start`, 'POST', {});
+    } catch (e) {
+      if (e.status !== 409) throw e;
+      snap = await api(`/api/session/${sessionId}`);    // 他人已先开始
+      if (snap.state !== 'RECORDING') throw new Error(`会议状态 ${snap.state} 不可加入`);
     }
-  });
-  pingTimer = setInterval(() => {
-    checkClockJump();   // 采集期时钟跳变检测（方案 §3.3.3）
-    if (ws?.readyState === WebSocket.OPEN) {
-      lastPingAt = performance.now();
-      ws.send(JSON.stringify({ t: 'ping' }));
-    }
-  }, 2000);
+  }
 
+  // ⑥ WS 入会（断线自动重连，见 RoomSocket）
+  roomSocket = new RoomSocket({
+    url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
+      + `/api/ws?session=${encodeURIComponent(sessionId)}&identity=${encodeURIComponent(identity)}`
+      + `&kind=standard&speaker=${encodeURIComponent(speakerId)}`
+      + `&token=${encodeURIComponent(authToken ?? '')}&name=${encodeURIComponent(roomDisplayName)}`,
+    onText: onRoomMessage,
+    onBinary: onDownlink,
+    onStatus: onSocketStatus,
+    onJoined: onSocketJoined,
+    onFatal: onSocketFatal,
+    beforeReconnect: checkStillRecording,
+  });
+  try {
+    await roomSocket.connect();
+  } catch (e) {
+    throw new Error(`入会失败：${e.message}`);
+  }
+  const joinedPc = performance.now();
+
+  // ⑦ 原点：本地第一个有效采样在房间时间轴上的位置 = 服务端登记的入会时刻 − T0
+  //    + 收到回执以来的本地流逝。离线对齐只在 ±200ms 内搜索，本地索引必须与房间域一致。
   const info = await api(`/api/session/${sessionId}`);
-  const me = info.participants.find((p) => p.identity === identity);
-  if (me) joinedAtMonoMs = me.joined_at_mono_ms;
+  const me = info.participants.find((p) => p.identity === identity && p.left_at_mono_ms == null);
+  if (!me || info.t0_mono_ms == null) throw new Error('入会状态异常：服务端未登记本设备，请重试');
+  joinedAtMonoMs = me.joined_at_mono_ms;
   flow.enterRoom({
     sessionId, speakerId, identity,
     topic: info.topic,
     aiTopicCards: info.ai_topic_cards ?? [],
     joinedAtMonoMs,
   });
+  if (!joinMicOn) {
+    pendingMuteClick = { muted: true, click_mono_ms: performance.now(), reason: 'user' };
+  }
+  const originMs = (me.joined_at_mono_ms - info.t0_mono_ms) + (performance.now() - joinedPc);
+  const origin = await withTimeout(
+    capture.setOrigin(Math.max(0, Math.round((originMs * A.RAW_SAMPLE_RATE) / 1000))),
+    4000,
+  ).catch(() => null);
+  if (origin === null) throw new Error('采集未启动（音频设备无响应），请重试');
+  lastBoundarySeen = origin;
+  await persistSnapshot();
+
+  // ⑧ 会中界面
   $('room-topic-title').textContent = info.topic;
   $('room-code').textContent = pendingMeeting ? `会议号 ${formatCode(pendingMeeting.code)}` : sessionId;
   $('room-state').textContent = STATE_LABEL[info.state] ?? info.state;
+  $('room-state').dataset.state = info.state;
   $('room-timer').textContent = `00:00 / ${fmtClock(SESSION.MAX_SEC)}`;
   $('room-cards').replaceChildren(...(info.ai_topic_cards ?? []).map((c) => {
     const el = document.createElement('span');
     el.textContent = c;
     return el;
   }));
+  // 角色：所有人可"离开会议"；仅主持人（预定人）可"结束会议"（对全员生效）
+  $('btn-end').hidden = !isOwner;
+  $('btn-leave').hidden = false;
+  updateListenButton();
+  if (!joinMicOn) {
+    flow.setMuted(true);
+    updateMuteButton(true);
+    mutedMap.set(identity, true);
+    roomSocket.sendJson({ t: 'mute' });
+  }
   renderMembersFrom(info.participants);
   showView('view-room');
+  startSpeechIndicator();
+  checkClockJump();
 
-  // 采集 → WS 媒体帧 + 本地分块
-  audioCtx = new AudioContext({ sampleRate: A.RAW_SAMPLE_RATE });
-  await audioCtx.resume();
-  assertCaptureSampleRate(audioCtx);   // 方案 §5.2 B1：实际采样率必须为 48k
-  assembler = new ChunkAssembler({ sampleRate: audioCtx.sampleRate });
-  buffer = new ChunkBuffer({
-    store: new IndexedDbChunkStore({ dbName: `duplex-${sessionId}-${speakerId}` }),
-    onOverflow: (reason, bytes) => handleBufferOverflow(reason, bytes),
+  try {
+    wakeLock = await navigator.wakeLock?.request('screen');
+  } catch { wakeLock = null; }
+
+  let lastPingAt = 0;
+  onPong = () => {
+    const rtt = performance.now() - lastPingAt;
+    rttSamples.push(rtt);
+    if (rttSamples.length > 2000) rttSamples.splice(0, rttSamples.length - 2000);
+    flow.setRtt(rtt);
+    $('room-rtt').textContent = rtt.toFixed(0);
+    $('room-net').classList.toggle('warn', rtt > RTT.WARN_MS);
+  };
+  pingTimer = setInterval(() => {
+    checkClockJump();   // 采集期时钟跳变检测（方案 §3.3.3）
+    lastPingAt = performance.now();
+    roomSocket?.sendJson({ t: 'ping' });
+  }, 2000);
+
+  // 后台持续上传（方案 §3.4.1：上传确认即删，不能等结算才传）
+  activeUploader = makeUploader(buffer, sessionId, speakerId);
+  uploadTimer = setInterval(async () => {
+    if (bgUploading || settling || !buffer) return;
+    bgUploading = true;
+    try {
+      await activeUploader.uploadAll({});
+    } catch { /* 网络失败：块留在本地，下一轮重试 */ }
+    bgUploading = false;
+  }, 5000);
+  // 元数据快照心跳：刷新/崩溃后可续传（审查 C3）
+  // 每 5s：在录分片检查点 + 元数据快照（崩溃/刷新最多丢 ~5s 本地音频，而非整块 30s）
+  snapshotTimer = setInterval(checkpointAndPersist, 5000);
+
+  elapsedTimer = setInterval(() => {
+    // 闭麦期间不上行媒体帧，lastBoundarySeen 不再前进：取音频时钟末端
+    const idx = Math.max(lastBoundarySeen, capture?.audioClockEnd ?? 0);
+    $('room-timer').textContent = `${fmtClock(idx / A.RAW_SAMPLE_RATE)} / ${fmtClock(SESSION.MAX_SEC)}`;
+  }, 500);
+}
+
+/** @template T @param {Promise<T>} p @param {number} ms @returns {Promise<T>} */
+function withTimeout(p, ms) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('超时')), ms);
+    Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
   });
-  capture = new CaptureEngine({
-    audioContext: audioCtx,
+}
+
+/** @param {ChunkBuffer} buf @param {string} sid @param {string} spk */
+function makeUploader(buf, sid, spk) {
+  return new ChunkUploader({
+    buffer: buf, fetch: authFetch, baseUrl: location.origin, sessionId: sid, speakerId: spk,
+  });
+}
+
+// ── 采集 ──
+
+/**
+ * 打开麦克风并启动采集 worklet。
+ * 上下文不是 48k（Safari 忽略请求）时由 worklet 换算到 48k；Firefox 在上下文采样率
+ * 与设备不一致时 createMediaStreamSource 抛 NotSupportedError → 改用设备原生采样率重试。
+ */
+async function startCapture() {
+  assembler = new ChunkAssembler({ sampleRate: A.RAW_SAMPLE_RATE });
+  const make = (ctx) => new CaptureEngine({
+    audioContext: ctx,
     mediaDevices: navigator.mediaDevices,
     workletUrl: '../src/client/capture/worklet.js',
     deviceId: selectedMicId,
+    deferOrigin: true,
+    startMuted: !joinMicOn,
     clock: { nowMs: () => performance.now() },
     onSamples: (samples, startSampleIndex) => {
       feedSpeechIndicator(samples);
       const open = capture?.openSegment;
-      if (!open) return;
-      for (const sealed of assembler.push(open.segmentId, samples, startSampleIndex)) {
-        buffer.put(sealed).catch((e) => handleBufferOverflow(e.message, BUFFER.IDB_HARD_CAP_MB * 1024 * 1024));
-      }
+      if (!open || !assembler) return;
+      for (const sealed of assembler.push(open.segmentId, samples, startSampleIndex)) trackPut(sealed);
     },
     onMediaFrame: (frame) => {
-      lastBoundarySeen = Math.max(lastBoundarySeen, frame.startSampleIndex + frame.samples.length);
-      if (ws?.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({
+      // 载荷已抽取为 16k（320 采样），时间轴推进按 48k 帧末端计
+      lastBoundarySeen = Math.max(lastBoundarySeen, frame.endSampleIndex);
+      const header = {
         t: 'audio', seq: frame.seq, rtp_ts: frame.rtpTs,
         samples: frame.samples.length, plc: frame.plc,
-      }));
-      ws.send(frame.samples.buffer);
+      };
+      // 闭麦期间整帧不上行；恢复上行的首帧告知服务端紧邻其前的闭麦帧数（记为数字静音）
+      if (frame.mutedFrames > 0) header.muted_frames = frame.mutedFrames;
+      roomSocket?.sendMedia(header, frame.samples.buffer);
     },
     onBoundary: (b) => {
       // 方案 §3.2 L-a：边界以 worklet 回报的 audio_sample_index 为权威
@@ -1065,52 +1295,474 @@ async function enterRoom() {
         click_mono_ms: click?.click_mono_ms ?? null,
         reason: click?.reason ?? null,
       });
+      schedulePersist();
     },
     onSegmentEnd: (seg) => {
-      const tail = assembler.flush(seg.segmentId);
-      if (tail) buffer.put(tail).catch((e) => handleBufferOverflow(e.message, BUFFER.IDB_HARD_CAP_MB * 1024 * 1024));
+      const tail = assembler?.flush(seg.segmentId);
+      if (tail) trackPut(tail);
+      schedulePersist();
     },
     onOverflow: (reason) => overflowEvents.push({ reason, at_mono_ms: performance.now() }),
+    onInputState: ({ present, sampleIndex }) => {
+      if (present) {
+        closeGap('no_input', sampleIndex);
+        setBanner('input', null);
+      } else {
+        openGap('no_input', sampleIndex);
+        setBanner('input', '⚠ 麦克风没有输入信号（设备断开或被系统静音），正在等待恢复……');
+      }
+    },
+    onTrackEnded: () => { handleTrackEnded(); },
   });
-  await capture.start();
-  startSpeechIndicator();
-  checkClockJump();
-
-  // 入会默认闭麦（加入弹窗未勾选"入会开启麦克风"）
-  if (!joinMicOn) {
-    const clickAt = performance.now();
-    if (capture.setMuted(true)) {
-      flow.setMuted(true);
-      updateMuteButton(true);
-      mutedMap.set(identity, true);
-      ws?.send(JSON.stringify({ t: 'mute' }));
-      pendingMuteClick = { muted: true, click_mono_ms: clickAt, reason: 'user' };
-      renderMembers();
-    }
-  }
-
+  captureRateHz = audioCtx.sampleRate;
+  capture = make(audioCtx);
   try {
-    wakeLock = await navigator.wakeLock?.request('screen');
-  } catch { wakeLock = null; }
+    await capture.start();
+  } catch (e) {
+    if (e?.name !== 'NotSupportedError') throw e;
+    audioCtx.onstatechange = null;
+    await audioCtx.close().catch(() => {});
+    audioCtx = new AudioContext({ latencyHint: 'interactive' });
+    await withTimeout(audioCtx.resume(), 4000).catch(() => {});
+    captureRateHz = audioCtx.sampleRate;
+    capture = make(audioCtx);
+    await capture.start();
+  }
+  micLabelAtJoin = capture.inputLabel || null;
+  if (captureRateHz !== A.RAW_SAMPLE_RATE) {
+    console.info(`[capture] 上下文采样率 ${captureRateHz}Hz，worklet 换算到 ${A.RAW_SAMPLE_RATE}Hz`);
+  }
+  audioCtx.onstatechange = onCaptureContextState;
+}
 
-  // 后台持续上传（方案 §3.4.1：上传确认即删，不能等结算才传）
-  activeUploader = new ChunkUploader({
-    buffer, fetch: authFetch, baseUrl: location.origin,
-    sessionId, speakerId,
+/** 分片落盘：登记在途 promise（结算前全部等待）；只有硬上限才进入 localOnly（审查 M6）。 */
+function trackPut(sealed) {
+  if (!buffer) return;
+  const p = buffer.put(sealed)
+    .then(() => schedulePersist())
+    .catch((e) => {
+      if (e instanceof BufferOverflowError) handleBufferOverflow(e.message, e.bytes);
+      else console.error('[buffer] 分片保存失败', e);
+    });
+  pendingPuts.add(p);
+  p.finally(() => pendingPuts.delete(p));
+}
+
+/** @param {string} reason @param {number} sampleIndex */
+function openGap(reason, sampleIndex) {
+  if (openGaps.has(reason)) return;
+  openGaps.set(reason, {
+    reason, audio_sample_index: sampleIndex, wall_ms: Date.now(), pc: performance.now(),
   });
-  uploadTimer = setInterval(async () => {
-    if (bgUploading || settling || !buffer) return;
-    bgUploading = true;
-    try {
-      await activeUploader.uploadAll({});
-    } catch { /* 网络失败：块留在 IndexedDB，下一轮重试 */ }
-    bgUploading = false;
-  }, 5000);
+  schedulePersist();
+}
 
-  elapsedTimer = setInterval(() => {
-    const idx = lastBoundarySeen;
-    $('room-timer').textContent = `${fmtClock(idx / A.RAW_SAMPLE_RATE)} / ${fmtClock(SESSION.MAX_SEC)}`;
-  }, 500);
+/** @param {string} reason @param {number|null} [endIndex] */
+function closeGap(reason, endIndex = null) {
+  const g = openGaps.get(reason);
+  if (!g) return;
+  openGaps.delete(reason);
+  captureGapEvents.push({
+    reason: g.reason,
+    audio_sample_index: g.audio_sample_index,
+    ...(endIndex != null ? { audio_sample_index_end: endIndex } : {}),
+    wall_ms: g.wall_ms,
+    duration_ms: Math.round(performance.now() - g.pc),
+  });
+  schedulePersist();
+}
+
+function gapEventsForMeta() {
+  return [
+    ...captureGapEvents,
+    ...[...openGaps.values()].map((g) => ({
+      reason: g.reason,
+      audio_sample_index: g.audio_sample_index,
+      wall_ms: g.wall_ms,
+      duration_ms: Math.round(performance.now() - g.pc),
+      open: true,
+    })),
+  ];
+}
+
+/**
+ * 采集上下文被挂起/中断（锁屏、来电、系统抢占）：渲染停止 → 本地索引停走。
+ * 恢复后让 worklet 索引前跳等长区间，保持与房间时间轴一致，并记为采集缺口（审查 M3）。
+ */
+function onCaptureContextState() {
+  if (!audioCtx || !capture || settling) return;
+  const st = audioCtx.state;
+  if (st === 'running') {
+    if (suspendedAt) {
+      const ms = performance.now() - suspendedAt.pc;
+      suspendedAt = null;
+      setBanner('ctx', null);
+      capture.skipAhead(Math.round((ms * A.RAW_SAMPLE_RATE) / 1000))
+        .then((idx) => {
+          lastBoundarySeen = Math.max(lastBoundarySeen, idx);
+          closeGap('context_suspended', idx);
+        })
+        .catch(() => {});
+    }
+    return;
+  }
+  if (st === 'closed') return;
+  if (!suspendedAt) {
+    suspendedAt = { pc: performance.now() };
+    openGap('context_suspended', capture.audioClockEnd);
+    setBanner('ctx', '⚠ 音频被系统中断（锁屏/来电/切后台），恢复后自动继续；请尽量保持页面在前台。');
+  }
+  audioCtx.resume().catch(() => {});
+}
+
+/** 尝试恢复被挂起的上下文（需要用户手势的浏览器在点击时生效）。 */
+function resumeContexts() {
+  if (audioCtx && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
+  if (playCtx && playCtx.state !== 'running' && playCtx.state !== 'closed') playCtx.resume().catch(() => {});
+}
+document.addEventListener('pointerdown', resumeContexts, { passive: true });
+
+/** 麦克风轨道结束（拔出/蓝牙断开/被系统收回）：自动重新打开，worklet 期间补零。 */
+async function handleTrackEnded() {
+  if (restartingInput || settling) return;
+  restartingInput = true;
+  setBanner('track', '⚠ 麦克风已断开，正在尝试重新连接……');
+  try {
+    for (let i = 0; i < 10 && capture && !settling; i += 1) {
+      try {
+        const fromId = capture.inputDeviceId;
+        const fromLabel = capture.inputLabel;
+        const at = capture.audioClockEnd;
+        await capture.restartInput({ deviceId: selectedMicId });
+        // deviceId 用 ideal：原设备不在时浏览器会打开别的麦克风，同样算一次换麦
+        if (capture.inputDeviceId && fromId && capture.inputDeviceId !== fromId) {
+          recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'auto_reconnect');
+        }
+        setBanner('track', null);
+        toast('麦克风已恢复');
+        return;
+      } catch { /* 设备暂不可用 */ }
+      await sleep(2000);
+    }
+    if (!settling) setBanner('track', '⚠ 麦克风无法恢复：请检查设备；可点击"离开会议"上传已录内容后重新入会。');
+  } finally {
+    restartingInput = false;
+  }
+}
+navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+  if (banners.has('track') && capture && !settling) handleTrackEnded();
+});
+
+// ── 会中 WS 事件 ──
+
+/** @type {() => void} */
+let onPong = () => {};
+
+function onRoomMessage(msg) {
+  if (msg.t === 'state') {
+    $('room-state').textContent = STATE_LABEL[msg.state] ?? msg.state;
+    $('room-state').dataset.state = msg.state;
+    if (msg.state === 'UPLOADING' || msg.state === 'CLOSED' || msg.state === 'CLOSING') settle('server-ended');
+  } else if (msg.t === 't-end') {
+    settle('server-ended');
+  } else if (msg.t === 'pong') {
+    onPong();
+  } else if (msg.t === 'peer-joined' || msg.t === 'peer-left') {
+    refreshPeers();
+  } else if (msg.t === 'track-muted' || msg.t === 'track-unmuted') {
+    mutedMap.set(msg.identity, msg.t === 'track-muted');
+    renderMembers();
+  }
+}
+
+function onSocketStatus(s) {
+  if (s.state === 'reconnecting') {
+    setBanner('net', `⚠ 网络中断，正在重连（第 ${s.attempt} 次）……本地录音不受影响。`);
+  } else if (s.state === 'open') {
+    setBanner('net', null);
+  }
+}
+
+function onSocketJoined(msg, { reconnect }) {
+  if (!reconnect) return;
+  // 重连后同步本端静音态与成员列表
+  if (capture?.muted) roomSocket?.sendJson({ t: 'mute' });
+  refreshPeers();
+  toast('已重新连接会议');
+}
+
+function onSocketFatal(e) {
+  setBanner('net', `已与会议断开：${e.message}`);
+  settle('fatal');
+}
+
+/** 重连前确认会话仍在录制；已结束则直接进入结算。 */
+async function checkStillRecording() {
+  try {
+    const s = await api(`/api/session/${sessionId}`);
+    if (s.state === 'RECORDING') return true;
+    settle('server-ended');
+    return false;
+  } catch (e) {
+    if (e.status === 404) {
+      settle('fatal');
+      return false;
+    }
+    return true;   // 仍断网：继续重连
+  }
+}
+
+// ── 收听他人（独立播放上下文） ──
+
+/** @param {AudioContext} ctx */
+async function startPlayback(ctx) {
+  playCtx = ctx;
+  try {
+    await ctx.audioWorklet.addModule('../src/client/playback/playback-worklet.js');
+    playNode = new AudioWorkletNode(ctx, 'duplex-playback', {
+      numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
+    });
+    playGain = ctx.createGain();
+    playGain.gain.value = listening ? 1 : 0;
+    playNode.connect(playGain).connect(ctx.destination);
+    if (selectedSinkId && typeof ctx.setSinkId === 'function') {
+      await ctx.setSinkId(selectedSinkId).catch(() => {});
+    }
+    playNode.port.postMessage({ type: 'enable', enabled: listening });
+  } catch (e) {
+    console.warn('[playback] 收听不可用', e);
+    toast('收听功能不可用（不影响录制）', 3600);
+    stopPlayback();
+  }
+}
+
+/** 收听诊断（运维排障 / E2E 断言）：向播放 worklet 查询统计。 */
+function playbackStats() {
+  if (!playNode) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const node = playNode;
+    const t = setTimeout(() => resolve(null), 1000);
+    const prev = node.port.onmessage;
+    node.port.onmessage = (ev) => {
+      if (ev.data?.type !== 'stats') return;
+      clearTimeout(t);
+      node.port.onmessage = prev;
+      resolve(ev.data);
+    };
+    node.port.postMessage({ type: 'stats' });
+  });
+}
+window.__duplexDebug = {
+  playbackStats,
+  // 上行诊断：因闭麦未上行的媒体帧数 / 因断线或背压丢弃的帧数
+  uplinkStats: () => ({
+    withheldFrames: capture?.withheldFramesTotal ?? 0,
+    droppedFrames: roomSocket?.droppedMediaFrames ?? 0,
+  }),
+};
+
+function stopPlayback() {
+  try { playNode?.disconnect(); } catch { /* 已断开 */ }
+  playCtx?.close().catch(() => {});
+  playCtx = null;
+  playNode = null;
+  playGain = null;
+}
+
+/** @param {ArrayBuffer} data */
+function onDownlink(data) {
+  if (!listening) return;
+  const f = parseDownlinkFrame(data);
+  if (!f || f.sourceId === identity) return;
+  feedRemoteLevel(f.sourceId, f.pcm);
+  if (!playNode) return;
+  playNode.port.postMessage({ type: 'frame', sourceId: f.sourceId, seq: f.seq, pcm: f.pcm }, [f.pcm.buffer]);
+}
+
+function updateListenButton() {
+  $('btn-listen').setAttribute('aria-pressed', String(listening));
+  // 文案保持短（移动端工具栏一格放得下），开/关由图标颜色与 aria-pressed 表达
+  $('listen-label').textContent = listening ? '收听：开' : '收听：关';
+}
+
+$('btn-listen').addEventListener('click', () => {
+  listening = !listening;
+  if (playGain) playGain.gain.value = listening ? 1 : 0;
+  playNode?.port.postMessage({ type: 'enable', enabled: listening });
+  if (listening) resumeContexts();
+  updateListenButton();
+});
+
+// ── 本地存储 / 元数据快照 / 断点续传 ──
+
+function readRegistry() {
+  try { return JSON.parse(localStorage.getItem(DB_REGISTRY_KEY) ?? '[]'); } catch { return []; }
+}
+function writeRegistry(list) {
+  try { localStorage.setItem(DB_REGISTRY_KEY, JSON.stringify(list)); } catch { /* 忽略 */ }
+}
+
+async function openAttemptStore() {
+  dbName = dbNameFor(sessionId, speakerId);
+  try {
+    const s = new IndexedDbChunkStore({ dbName });
+    await s.getMeta();   // 真正打开：隐私模式/配额问题在此暴露
+    chunkStore = s;
+    writeRegistry(registryAdd(readRegistry(), dbName));
+  } catch (e) {
+    console.warn('[store] IndexedDB 不可用，降级内存', e);
+    chunkStore = new InMemoryChunkStore();
+    setBanner('storage', '⚠ 浏览器本地存储不可用：录音暂存内存并持续上传，请勿刷新或关闭页面。');
+  }
+  buffer = new ChunkBuffer({
+    store: chunkStore,
+    onStoreError: () => setBanner('storage', '⚠ 本地存储写入失败：录音暂存内存并持续上传，请勿刷新或关闭页面。'),
+  });
+}
+
+/** 入会失败回滚：本 attempt 没有任何分片时删除本地库。 */
+async function discardEmptyAttemptStore() {
+  const s = chunkStore;
+  const name = dbName;
+  chunkStore = null;
+  buffer = null;
+  if (!s) return;
+  try {
+    if ((await s.keys()).length === 0) {
+      await s.destroy?.();
+      writeRegistry(registryRemove(readRegistry(), name));
+    }
+  } catch { /* 留给启动续传 */ }
+}
+
+/** 结算成功：删除本地库。 */
+async function finishAttemptStore() {
+  const s = chunkStore;
+  const name = dbName;
+  chunkStore = null;
+  try { await s?.destroy?.(); } catch { /* 忽略 */ }
+  writeRegistry(registryRemove(readRegistry(), name));
+}
+
+/**
+ * 构造说话人元数据。
+ * recording_segments 只声明"已落盘或已上传"的连续数据（见 recovery.snapshotSegments），
+ * 所以无论在哪个时刻崩溃，快照都与可交付分片严格等长。
+ * @param {boolean} final 结算终稿（无未封口分段）
+ * @param {number|null} [leftAt]
+ */
+function buildMeta(final, leftAt = null) {
+  const segs = snapshotSegments({
+    segments: capture?.segments ?? [],
+    openSegment: final ? null : (capture?.openSegment ?? null),
+    durableEnd: (id, st) => buffer?.durableEnd(id, st) ?? st,
+  });
+  const sorted = [...rttSamples].sort((a, b) => a - b);
+  const meta = flow.buildSpeakerMeta({
+    joinedAtMonoMs: Math.max(0, Math.round(joinedAtMonoMs)),
+    leftAtMonoMs: leftAt,
+    recordingSegments: segs,
+    muteEvents: buildMuteEvents(boundaryEvents, capture?.audioClockEnd ?? lastBoundarySeen),
+    bufferOverflowEvents: overflowEvents,
+    clockJumpDetected,
+    rttMedianMs: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
+    rttP95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null,
+    device: navigator.userAgent,
+  });
+  meta.capture_gap_events = gapEventsForMeta();
+  meta.capture_sample_rate_hz = captureRateHz;
+  meta.mic_device_label = micLabelAtJoin;
+  meta.device_switch_events = deviceSwitchEvents;
+  return meta;
+}
+
+/** 检查点：把在录（未满 30s）分片写入本地库，随后写元数据快照（快照只声明已落盘数据）。 */
+async function checkpointAndPersist() {
+  if (assembler && buffer && !settling) {
+    await Promise.allSettled(assembler.peekOpen().map((c) => buffer.putPartial(c)));
+  }
+  schedulePersist();
+}
+
+let persistBusy = false;
+let persistDirty = false;
+function schedulePersist() {
+  persistDirty = true;
+  if (!persistBusy) persistSnapshot();
+}
+
+/** 写元数据快照（带心跳时间戳；其他标签页据此判断本库是否仍在使用）。 */
+async function persistSnapshot() {
+  if (!chunkStore || !flow.room || !authUser) return;
+  persistBusy = true;
+  persistDirty = false;
+  try {
+    await chunkStore.putMeta({
+      sessionId, speakerId, identity, attemptId,
+      userId: authUser.user_id,
+      meta: buildMeta(false),
+      updatedAt: Date.now(),
+    });
+  } catch (e) {
+    console.warn('[store] 元数据快照写入失败', e);
+  } finally {
+    persistBusy = false;
+    if (persistDirty) setTimeout(() => { if (!persistBusy) persistSnapshot(); }, 200);
+  }
+}
+
+let resumeRunning = false;
+/**
+ * 启动续传：收尾本机残留的未完成录音（刷新、崩溃、结算中断网后关页面）。
+ * 只处理属于当前账号、且心跳已停止（无其他标签页在用）的库。
+ */
+async function resumeLeftovers() {
+  if (resumeRunning || !authUser || !globalThis.indexedDB) return;
+  resumeRunning = true;
+  let done = 0;
+  try {
+    let dbs = [];
+    try { dbs = (await indexedDB.databases?.()) ?? []; } catch { dbs = []; }
+    const names = leftoverCandidates(readRegistry(), dbs, chunkStore ? dbName : null);
+    for (const name of names) {
+      try {
+        const store = new IndexedDbChunkStore({ dbName: name });
+        const r = await resumeLeftover({
+          store,
+          userId: authUser.user_id,
+          getSessionState: async (sid) => {
+            try {
+              return (await api(`/api/session/${sid}`)).state;
+            } catch (e) {
+              if (e.status === 404) return null;
+              throw e;
+            }
+          },
+          makeBuffer: (st) => new ChunkBuffer({ store: st, includePartial: true }),
+          makeUploader: (buf, rec) => makeUploader(buf, rec.sessionId, rec.speakerId),
+          putMeta: async (rec) => {
+            try {
+              await api(`/api/session/${rec.sessionId}/speaker/${rec.speakerId}/meta`, 'PUT', rec.meta);
+            } catch (e) {
+              if (e.status !== 404) throw e;
+            }
+          },
+        });
+        if (r.action === 'resume' || r.action === 'drop' || r.action === 'destroy-empty') {
+          writeRegistry(registryRemove(readRegistry(), name));
+        }
+        if (r.action === 'resume') done += 1;
+        if (r.action === 'drop' && r.dropped) {
+          console.warn(`[resume] ${name}：会议已结束或不存在，丢弃 ${r.dropped} 个本地分片`);
+        }
+      } catch (e) {
+        console.warn(`[resume] ${name} 暂未完成：${e.message}`);
+      }
+    }
+  } finally {
+    resumeRunning = false;
+  }
+  if (done) toast(`已自动上传 ${done} 段上次未完成的录音`, 4000);
 }
 
 // ── 成员渲染 ──
@@ -1142,7 +1794,9 @@ function renderMembers() {
     avatar.textContent = name.slice(0, 1);
     const mic = document.createElement('span');
     mic.className = `member-mic${muted ? ' muted' : ''}`;
-    mic.textContent = muted ? '🔇' : '🎤';
+    mic.innerHTML = micIconSvg();
+    mic.dataset.micId = p.identity;
+    mic.title = muted ? '已静音' : '麦克风已开启';
     avatar.appendChild(mic);
     const nameEl = document.createElement('div');
     nameEl.className = 'member-name';
@@ -1165,12 +1819,16 @@ function renderMembers() {
     rowName.className = 'member-row-name';
     rowName.textContent = `${name}${isMe ? '（我）' : ''}`;
     const rowMic = document.createElement('span');
-    rowMic.className = 'member-row-mic';
-    rowMic.textContent = muted ? '🔇' : '🎤';
+    rowMic.className = `member-row-mic${muted ? ' muted' : ''}`;
+    rowMic.innerHTML = micIconSvg();
+    rowMic.dataset.micId = p.identity;
     li.append(mini, rowName, rowMic);
     rows.push(li);
   }
-  grid.classList.toggle('single', lastParticipants.length === 1);
+  const n = lastParticipants.length;
+  grid.classList.toggle('single', n === 1);
+  // 人数分档：移动端按档位放大卡片铺满屏幕（桌面沿用固定尺寸）
+  grid.dataset.count = n <= 1 ? 'one' : n === 2 ? 'two' : n <= 4 ? 'few' : 'many';
   grid.replaceChildren(...tiles);
   list.replaceChildren(...rows);
 }
@@ -1204,30 +1862,37 @@ function handleBufferOverflow(reason, bytes) {
     $('mute-label').textContent = '本地已停';
   }
   $('btn-mute').disabled = true;
-  $('room-banner').hidden = false;
-  $('room-banner').textContent = `⚠ 本地缓冲已达硬上限（${Math.round(bytes / 1024 / 1024)}MB），`
-    + '已停止本地录制；实时采集仍在继续，缺口将由参考轨热备补齐。请保持页面打开直到上传结算。';
+  setBanner('overflow', `⚠ 本地缓冲已达硬上限（${Math.round(bytes / 1024 / 1024)}MB），`
+    + '已停止本地录制；实时采集仍在继续，缺口将由参考轨热备补齐。请保持页面打开直到上传结算。');
 }
 
 // ── 工具栏 ──
 
-// ── 会中"正在说话"指示 ──
+// ── 会中麦克风电平指示（仿主流会议软件：话筒内绿色随音量涨落） ──
 //
-// 与会前检测同一套口径（voiceLikeLevelDb：过零率闸 + 人声频带能量），
-// 但门限更高（SPEECH_INDICATOR_DB）——指示器回答"我此刻在说话吗"，
-// 环境底噪不该点亮。数据源是采集回调的真实音频：闭麦时 worklet 只推
-// 静音帧、onSamples 不再触发，指示自然熄灭（静音态另由 muted 强制压暗）。
-// 4096 点（85ms）比单帧 1024 稳得多：1024 窗口太短，音节内的电平起伏就能
-// 让点在"亮/灭"之间来回跳，看着像在晃；85ms 窗口取的是"这一瞬间的声音"，
-// 配合 600ms 保持，指示点只在开口/闭嘴时变化。
+// 与会前检测同一套口径（voiceLikeLevelDb：过零率闸 + 人声频带能量）：
+// 不像人声的信号（直流、低频嗡声、虚拟声卡恒定输出）一律记 0，绿色不涨。
+// 数据源是采集回调的真实音频：闭麦时 worklet 只推静音帧、onSamples 不再
+// 触发，电平自然回落（静音态另由 muted 强制归零并显示红色斜杠）。
+// 4096 点（85ms）窗口每 80ms 评估一次；显示层瞬时起音、线性回落
+// （MicLevelSmoother），绿色跟着说话起伏而不闪烁。
+// 他人的电平取自下行实时语音（仅在"收听"开启时可得）。
 const SPEECH_WINDOW_SAMPLES = 4096;
 const speechBuf = new Int16Array(SPEECH_WINDOW_SAMPLES);
 let speechLen = 0;
 let speechLastMs = 0;
 let speechLastEvalMs = 0;
 let speechTimer = null;
+/** 本人最近一次评估的目标电平 [0,1] 及时刻 */
+let selfLevel = { lvl: 0, at: 0 };
+/** identity → { lvl, at }：他人最近 100ms 内的峰值目标电平 */
+const remoteLevels = new Map();
+/** identity（含本人）→ 显示平滑器 */
+const levelSmoothers = new Map();
+/** 目标电平超过该时长未刷新即视为 0（数据断流时绿色回落） */
+const LEVEL_STALE_MS = 200;
 
-/** 喂入最新音频量子，维护"最近 1 秒内说过话"的时间戳。 */
+/** 喂入最新音频量子：维护本人电平与"最近说过话"的时间戳。 */
 function feedSpeechIndicator(samples) {
   if (!samples?.length) return;
   const keep = SPEECH_WINDOW_SAMPLES;
@@ -1244,27 +1909,60 @@ function feedSpeechIndicator(samples) {
   }
   if (speechLen < keep) return;
   const now = performance.now();
-  if (now - speechLastEvalMs < 80) return;   // ≈12 次/秒：指示器够用，又不烧 CPU
+  if (now - speechLastEvalMs < 80) return;   // ≈12 次/秒：够用，又不烧 CPU
   speechLastEvalMs = now;
   const rate = audioCtx?.sampleRate || A.RAW_SAMPLE_RATE;
-  if (voiceLikeLevelDb(speechBuf, rate, false) > SPEECH_INDICATOR_DB) speechLastMs = now;
+  const db = voiceLikeLevelDb(speechBuf, rate, false);
+  selfLevel = { lvl: micLevelFromDb(db), at: now };
+  if (db > SPEECH_INDICATOR_DB) speechLastMs = now;
 }
 
-/** 按"最近 600ms 内说过话"渲染指示点（含静音态压制）。只切颜色，不动尺寸。 */
+/** 他人下行帧（20ms @16k）→ 目标电平（100ms 内取峰值，避免逐帧抖动）。 */
+function feedRemoteLevel(sourceId, pcm) {
+  const now = performance.now();
+  const lvl = micLevelFromDb(voiceLikeLevelDb(pcm, DOWNLINK.RATE, false));
+  const cur = remoteLevels.get(sourceId);
+  if (!cur || lvl >= cur.lvl || now - cur.at > 100) remoteLevels.set(sourceId, { lvl, at: now });
+}
+
+function displayLevel(id, target, now) {
+  let sm = levelSmoothers.get(id);
+  if (!sm) { sm = new MicLevelSmoother(); levelSmoothers.set(id, sm); }
+  return sm.step(target, now);
+}
+
+/** 每 50ms 刷新：工具栏话筒、成员卡片/列表话筒、说话绿圈。只改 CSS 变量与类名。 */
 function renderSpeechIndicator() {
-  const dot = $('speech-dot');
-  if (!dot) return;
-  const muted = capture?.muted === true;
-  const on = !muted && speechLastMs > 0
-    && performance.now() - speechLastMs < SPEECH_INDICATOR_RELEASE_MS;
-  dot.classList.toggle('on', on);
+  const now = performance.now();
+  const selfMuted = capture?.muted === true;
+  const selfTarget = !selfMuted && now - selfLevel.at < LEVEL_STALE_MS ? selfLevel.lvl : 0;
+  const mine = selfMuted ? 0 : displayLevel(identity, selfTarget, now);
+  if (selfMuted) levelSmoothers.get(identity)?.reset();
+  $('btn-mute').style.setProperty('--mic-level', mine.toFixed(3));
+
+  for (const el of document.querySelectorAll('[data-mic-id]')) {
+    const id = el.dataset.micId;
+    const isMe = id === identity;
+    const muted = isMe ? selfMuted : (mutedMap.get(id) ?? false);
+    let lvl = 0;
+    if (isMe) lvl = mine;
+    else if (!muted) {
+      const r = remoteLevels.get(id);
+      lvl = displayLevel(id, r && now - r.at < LEVEL_STALE_MS ? r.lvl : 0, now);
+    }
+    el.style.setProperty('--mic-level', lvl.toFixed(3));
+    el.closest('.member-avatar')?.classList.toggle('speaking', !muted && lvl > MIC_SPEAKING_LEVEL);
+  }
+
+  const on = !selfMuted && speechLastMs > 0
+    && now - speechLastMs < SPEECH_INDICATOR_RELEASE_MS;
   const txt = $('speech-text');
-  if (txt) txt.textContent = muted ? '已静音' : on ? '正在说话' : '未检测到说话';
+  if (txt) txt.textContent = selfMuted ? '已静音' : on ? '正在说话' : '未检测到说话';
 }
 
 function startSpeechIndicator() {
   stopSpeechIndicator();
-  speechTimer = setInterval(renderSpeechIndicator, 100);
+  speechTimer = setInterval(renderSpeechIndicator, 50);
 }
 
 function stopSpeechIndicator() {
@@ -1273,13 +1971,17 @@ function stopSpeechIndicator() {
   speechLen = 0;
   speechLastMs = 0;
   speechLastEvalMs = 0;
-  $('speech-dot')?.classList.remove('on');
+  selfLevel = { lvl: 0, at: 0 };
+  remoteLevels.clear();
+  levelSmoothers.clear();
+  $('btn-mute')?.style.setProperty('--mic-level', '0');
 }
 
 function updateMuteButton(muted) {
   // 图标由 CSS 按 .muted 切换两套矢量图，这里只改文案
   $('mute-label').textContent = muted ? '解除静音' : '静音';
   $('btn-mute').classList.toggle('muted', muted);
+  $('btn-mute').title = muted ? '麦克风已静音，点击解除' : '麦克风已开启，点击静音';
 }
 
 $('btn-mute').addEventListener('click', () => {
@@ -1292,7 +1994,7 @@ $('btn-mute').addEventListener('click', () => {
   updateMuteButton(next);
   mutedMap.set(identity, next);
   renderMembers();
-  ws?.send(JSON.stringify({ t: next ? 'mute' : 'unmute' }));
+  roomSocket?.sendJson({ t: next ? 'mute' : 'unmute' });
   pendingMuteClick = { muted: next, click_mono_ms: clickAt, reason: 'user' };
 });
 
@@ -1312,20 +2014,126 @@ $('btn-invite').addEventListener('click', async () => {
   }
 });
 
-$('btn-devices').addEventListener('click', () => {
-  toast('设备选择与检测在入会前完成；如需更换麦克风，请结束本场后重新入会。', 3600);
+// ── 话筒菜单（^）：会中选择麦克风；"设备"按钮打开同一菜单 ──
+
+function recordDeviceSwitch(at, fromLabel, toLabel, reason) {
+  deviceSwitchEvents.push({
+    audio_sample_index: at, wall_ms: Date.now(),
+    from_label: fromLabel || null, to_label: toLabel || null, reason,
+  });
+  schedulePersist();
+}
+
+/** 关闭所有工具栏弹出菜单 */
+function closePopMenus() {
+  for (const [menu, btn] of [['mic-menu', 'btn-mic-menu'], ['more-menu', 'btn-more']]) {
+    $(menu).hidden = true;
+    $(btn)?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+async function openMicMenu() {
+  const menu = $('mic-menu');
+  const list = $('mic-menu-list');
+  closePopMenus();
+  list.replaceChildren(Object.assign(document.createElement('li'), {
+    className: 'pop-empty', textContent: '正在读取设备……',
+  }));
+  menu.hidden = false;
+  $('btn-mic-menu').setAttribute('aria-expanded', 'true');
+  let inputs = [];
+  try {
+    ({ inputs } = organizeDevices(await navigator.mediaDevices.enumerateDevices()));
+  } catch { /* 无权限或不支持 */ }
+  const current = capture?.inputDeviceId ?? selectedMicId;
+  if (!inputs.length) {
+    list.replaceChildren(Object.assign(document.createElement('li'), {
+      className: 'pop-empty', textContent: '未找到可用的麦克风',
+    }));
+    return;
+  }
+  list.replaceChildren(...inputs.map((d) => {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `pop-item${d.deviceId === current ? ' current' : ''}`;
+    b.setAttribute('role', 'menuitemradio');
+    b.setAttribute('aria-checked', String(d.deviceId === current));
+    b.textContent = d.virtual ? `${d.label}（虚拟设备）` : d.label;
+    b.addEventListener('click', () => switchMic(d.deviceId));
+    li.appendChild(b);
+    return li;
+  }));
+}
+
+async function switchMic(deviceId) {
+  closePopMenus();
+  if (!capture || settling || restartingInput) return;
+  if (deviceId === capture.inputDeviceId) return;
+  restartingInput = true;
+  const fromLabel = capture.inputLabel;
+  const at = capture.audioClockEnd;
+  try {
+    await capture.restartInput({ deviceId });
+    selectedMicId = deviceId;
+    recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'user');
+    toast(`已切换到：${capture.inputLabel || '新麦克风'}`);
+  } catch (e) {
+    toast(`切换麦克风失败：${e?.message ?? e}`, 3600);
+  } finally {
+    restartingInput = false;
+  }
+}
+
+$('btn-mic-menu').addEventListener('click', (e) => {
+  e.stopPropagation();
+  if ($('mic-menu').hidden) openMicMenu(); else closePopMenus();
+});
+$('btn-devices').addEventListener('click', (e) => { e.stopPropagation(); openMicMenu(); });
+$('btn-more').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const open = $('more-menu').hidden;
+  closePopMenus();
+  $('more-menu').hidden = !open;
+  $('btn-more').setAttribute('aria-expanded', String(open));
+});
+$('more-menu').addEventListener('click', (e) => {
+  const proxy = e.target.closest('[data-proxy]')?.dataset.proxy;
+  if (!proxy) return;
+  e.stopPropagation();
+  closePopMenus();
+  if (proxy === 'btn-devices') openMicMenu(); else $(proxy).click();
+});
+for (const id of ['mic-menu', 'more-menu']) $(id).addEventListener('click', (e) => e.stopPropagation());
+document.addEventListener('click', closePopMenus);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopMenus(); });
+
+// 主持人：结束会议（对全员生效）。/end 失败不阻断本人结算（审查 M4）。
+$('btn-end').addEventListener('click', async () => {
+  if (!confirm('确定结束会议吗？所有成员的录制都将停止并进入上传结算。')) return;
+  $('btn-end').disabled = true;
+  $('btn-leave').disabled = true;
+  let ended = false;
+  for (let i = 0; i < 3 && !ended; i += 1) {
+    try {
+      await api(`/api/session/${sessionId}/end`, 'POST', { reason: 'manual' });
+      ended = true;
+    } catch (e) {
+      if (e.status === 409) { ended = true; break; }     // 已在结束/结算中
+      if (e.status && e.status < 500 && e.status !== 429) break;   // 无权限等：不重试
+      await sleep(800 * (i + 1));
+    }
+  }
+  if (!ended) toast('结束会议请求失败：已为你离开会议并上传本人录音，会议对其他成员仍在进行。', 5000);
+  settle(ended ? 'end' : 'leave');
 });
 
-$('btn-end').addEventListener('click', async () => {
-  if (!confirm('确定结束本场会议吗？结束后将进入数据上传结算，不可继续录制。')) return;
+// 所有参会人：离开会议（只结束本人录音，会议对其他人继续）
+$('btn-leave').addEventListener('click', () => {
+  if (!confirm('确定离开会议吗？离开后将上传你的录音；会议对其他成员继续进行。')) return;
+  $('btn-leave').disabled = true;
   $('btn-end').disabled = true;
-  try {
-    await api(`/api/session/${sessionId}/end`, 'POST', { reason: 'manual' });
-    await settle();
-  } catch (e) {
-    toast(`结束失败：${e.message}`);
-    $('btn-end').disabled = false;
-  }
+  settle('leave');
 });
 
 // ── 闭麦事件 / 时钟守卫（与采集契约相关，逻辑不变） ──
@@ -1373,99 +2181,129 @@ function checkClockJump() {
   }
 }
 
-/** 采集域采样率守卫（方案 §5.2 B1） */
-function assertCaptureSampleRate(ctx) {
-  if (ctx.sampleRate !== A.RAW_SAMPLE_RATE) {
-    throw new Error(`浏览器未按请求使用 ${A.RAW_SAMPLE_RATE}Hz（实际 ${ctx.sampleRate}Hz）。`
-      + '方案 §5.2 B1：采集域必须为 48kHz，否则整条时间轴与分片索引全部错乱；'
-      + '请改用 Chrome/Edge，或检查系统音频设备采样率后重试。');
-  }
-}
-
 // ───────────────────────── 上传结算 ─────────────────────────
 
-async function settle() {
-  if (settling || flow.stage !== Stage.ROOM) return;
-  settling = true;
-  try {
-    if (capture?.openSegment) {
-      const open = capture.openSegment;
-      await capture.stop();
-      const tail = assembler.flush(open.segmentId);
-      if (tail) await buffer.put(tail);
-    } else {
-      await capture?.stop();
-    }
-    for (const sealed of assembler.flushAll()) await buffer.put(sealed);
-    clearInterval(elapsedTimer);
-    clearInterval(pingTimer);
-    stopSpeechIndicator();
-    while (bgUploading) await new Promise((r) => setTimeout(r, 100));
+/** 等待 ms，浏览器恢复联网（'online'）时提前返回。 */
+function waitOrOnline(ms) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(t);
+      window.removeEventListener('online', done);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    window.addEventListener('online', done);
+  });
+}
 
-    const segs = capture?.segments ?? [];
-    const sorted = [...rttSamples].sort((a, b) => a - b);
-    let leftAt = null;
+/** 离场时刻：WS 关闭后服务端异步登记，短暂轮询；拿不到时用 T_end 或留空。 */
+async function fetchLeftAt() {
+  for (let i = 0; i < 4; i += 1) {
     try {
       const snap = await api(`/api/session/${sessionId}`);
       const meNow = snap.participants.find((p) => p.identity === identity);
-      leftAt = meNow?.left_at_mono_ms ?? snap.t_end_mono_ms ?? null;
-      if (leftAt != null) leftAt = Math.max(0, Math.round(leftAt));
-    } catch { /* 快照不可得时留空 */ }
+      const v = meNow?.left_at_mono_ms ?? snap.t_end_mono_ms ?? null;
+      if (v != null) return Math.max(0, Math.round(v));
+    } catch { /* 网络抖动：重试 */ }
+    await sleep(400);
+  }
+  return null;
+}
+
+/** 提交元数据：网络/服务端瞬时错误无限重试（封顶退避）；404 会话已不存在则放弃。 */
+async function putMetaWithRetry(meta) {
+  for (let round = 0; ; round += 1) {
+    try {
+      await api(`/api/session/${sessionId}/speaker/${speakerId}/meta`, 'PUT', meta);
+      $('upload-wait').textContent = '';
+      return true;
+    } catch (e) {
+      if (e.status === 404) return false;
+      if (e.status === 401 || e.status === 403) throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+      if (e.status && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) throw e;
+      const delayMs = settleBackoffMs(round);
+      $('upload-wait').textContent = `网络异常，${Math.round(delayMs / 1000)} 秒后自动重试提交……`;
+      await waitOrOnline(delayMs);
+    }
+  }
+}
+
+/**
+ * 结算：停采集 → 等待全部分片落盘（S3）→ 离开房间 → 直到全部上传（M7）→ 提交元数据 → 清理本地。
+ * 不依赖 T_end：离开会议时会话可能仍在录制，服务端在录制中同样接受分片与元数据。
+ * 任一步失败，数据都留在本地并由下次启动续传。
+ * @param {'leave'|'end'|'server-ended'|'fatal'} [reason]
+ */
+async function settle(reason = 'leave') {
+  if (settling || flow.stage !== Stage.ROOM) return;
+  settling = true;
+  for (const t of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(t);
+  stopSpeechIndicator();
+  showView('view-uploading');
+  $('upload-status').textContent = reason === 'server-ended' ? '会议已结束，正在保存录音……' : '正在保存录音……';
+  $('upload-wait').textContent = '';
+  try {
+    if (capture) await capture.stop();      // 封口分段 → onSegmentEnd 已把尾块交给 trackPut
+    if (assembler) for (const sealed of assembler.flushAll()) trackPut(sealed);
+    while (pendingPuts.size > 0) await Promise.allSettled([...pendingPuts]);
+    while (bgUploading) await sleep(100);
+
+    // 离开房间（服务端据此登记离场；他人不受影响）并释放音频设备
+    roomSocket?.close();
+    roomSocket = null;
+    stopPlayback();
+    if (audioCtx) {
+      audioCtx.onstatechange = null;
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    for (const r of [...openGaps.keys()]) closeGap(r, capture?.audioClockEnd ?? null);
+
     if (localRecordingStopped && overflowEvents.length) {
-      const lastSeg = segs.at(-1);
+      const lastSeg = capture?.segments.at(-1);
       const overflowEnd = lastSeg?.audioSampleIndexEnd ?? overflowStartIndex ?? 0;
-      const endIdx = Math.max(overflowEnd, lastBoundarySeen);
+      const endIdx = Math.max(overflowEnd, capture?.audioClockEnd ?? lastBoundarySeen);
       const ev = overflowEvents[overflowEvents.length - 1];
       if (ev.audio_sample_index_end === undefined) {
         ev.audio_sample_index_end = endIdx;
         ev.duration_sec = Math.max(0, (endIdx - ev.audio_sample_index_start) / A.RAW_SAMPLE_RATE);
       }
     }
-    const meta = flow.buildSpeakerMeta({
-      joinedAtMonoMs: Math.max(0, Math.round(joinedAtMonoMs)),
-      leftAtMonoMs: leftAt,
-      recordingSegments: segs.map((s) => ({
-        segment_id: s.segmentId,
-        audio_sample_index_start: s.audioSampleIndexStart,
-        audio_sample_index_end: s.audioSampleIndexEnd,
-      })),
-      muteEvents: buildMuteEvents(boundaryEvents, lastBoundarySeen),
-      bufferOverflowEvents: overflowEvents,
-      clockJumpDetected,
-      rttMedianMs: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
-      rttP95Ms: sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null,
-      device: navigator.userAgent,
-    });
-    await api(`/api/session/${sessionId}/speaker/${speakerId}/meta`, 'PUT', meta);
+    await persistSnapshot();   // 上传期间关页面/崩溃也能续传
 
     flow.startSettlement();
-    showView('view-uploading');
-    clearInterval(uploadTimer);
-    const uploader = activeUploader ?? new ChunkUploader({
-      buffer, fetch: authFetch, baseUrl: location.origin,
-      sessionId, speakerId,
-    });
-    const result = await uploader.uploadAll({
+    $('upload-status').textContent = '正在上传录音分片……';
+    const uploader = activeUploader ?? makeUploader(buffer, sessionId, speakerId);
+    const r = await uploader.uploadUntilDone({
       onProgress: (done, total) => {
         flow.reportProgress(done, total);
         $('upload-bar').value = total ? done / total : 1;
         $('upload-done').textContent = String(done);
         $('upload-total').textContent = String(total);
       },
+      onWait: ({ delayMs }) => {
+        $('upload-wait').textContent = `网络异常，${Math.round(delayMs / 1000)} 秒后自动重试`
+          + '（录音已保存在本机；也可关闭页面，下次打开时自动续传）';
+      },
+      wait: waitOrOnline,
     });
-    const finished = flow.finishUpload(result);
-    if (finished.done) {
-      $('upload-status').textContent = '全部分片已确认入库';
-      showView('view-done');
-      try { ws?.close(); } catch { /* 忽略 */ }
-      audioCtx?.close().catch(() => {});
-      wakeLock?.release().catch(() => {});
-      wakeLock = null;
-    } else {
-      fail(`${result.failed.length} 个分片上传失败，可刷新页面重试（断点续传）`);
-    }
+    $('upload-wait').textContent = '';
+
+    $('upload-status').textContent = '正在提交元数据……';
+    const leftAt = await fetchLeftAt();
+    const accepted = await putMetaWithRetry(buildMeta(true, leftAt));
+    await finishAttemptStore();
+    flow.finishUpload({ failed: [] });
+    $('upload-status').textContent = '';
+    const notes = [];
+    if (r.dropped.length) notes.push(`${r.dropped.length} 个分片被服务端拒收（会议已关闭或数据冲突）`);
+    if (!accepted) notes.push('会议在服务端已不存在');
+    $('done-note').textContent = notes.join('；');
+    showView('view-done');
+    teardownSession();
   } catch (e) {
-    fail(e.message);
+    const keep = '录音已保存在本机，重新打开页面并登录后将自动续传。';
+    fail(e instanceof UploadAuthError ? `${e.message}。${keep}` : `${e.message}。${keep}`);
   }
 }
 
@@ -1473,19 +2311,41 @@ $('btn-back-home').addEventListener('click', () => { resetAttempt(); enterHome()
 $('btn-retry').addEventListener('click', () => { resetAttempt(); enterHome(); });
 
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible' && flow.stage === Stage.ROOM && !wakeLock) {
+  if (document.visibilityState !== 'visible') {
+    if (flow.stage === Stage.ROOM) schedulePersist();
+    return;
+  }
+  resumeContexts();
+  if (flow.stage === Stage.ROOM && !wakeLock) {
     try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* 降级 */ }
   }
 });
 
+// 注意：不在 beforeunload 里关 WS——用户可能在确认框里选择"留下"。
+// 页面真正卸载时浏览器会关闭连接，服务端据此登记离场。
 window.addEventListener('beforeunload', (ev) => {
   if (flow.stage === Stage.ROOM || flow.stage === Stage.UPLOADING) {
     ev.preventDefault();
     ev.returnValue = '';
   }
-  try { ws?.close(); } catch { /* 忽略 */ }
+});
+window.addEventListener('pagehide', () => {
+  if (flow.stage === Stage.ROOM && !settling) {
+    // 刷新/关页/崩溃前尽力保住未满 30s 的尾块：同步封口分段并把尾块交给 IndexedDB。
+    // capture.stop() 的封口在首个 await 之前同步完成 → onSegmentEnd → trackPut 同步发起事务，
+    // 浏览器会为卸载前已创建的 IDB 事务尽量提交。元数据快照只声明已落盘的数据，
+    // 尾块若未写成功也不会造成声明与分片不一致。
+    unloadSealed = true;
+    try { capture?.stop(); } catch { /* 尽力而为 */ }
+    try { if (assembler) for (const sealed of assembler.flushAll()) trackPut(sealed); } catch { /* 同上 */ }
+    schedulePersist();
+  }
   stopSpeakerTest();
   stopMicTest();
+});
+// 从往返缓存（bfcache）恢复：采集已在 pagehide 停止，必须整页重载走续传与重新入会
+window.addEventListener('pageshow', (ev) => {
+  if (ev.persisted && unloadSealed) location.reload();
 });
 
 // ───────────────────────── 启动 ─────────────────────────

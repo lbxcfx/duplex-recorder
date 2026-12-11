@@ -5,7 +5,9 @@
  *   - 按 **RTP timestamp 增量** 定位写盘（不按到达时刻、不用定时器盲写），
  *     彻底避免网络抖动导致的重复帧/丢帧；
  *   - 同步输出**四态 loss_mask**：0 正常 / 1 网络丢包补零 / 2 PLC 合成 / 3 录制器空窗；
- *   - 参考轨整场等长（跨 part 合计 == round(D × 48000 / 1000)），未进房/闭麦补零；
+ *   - 参考轨整场等长（跨 part 合计 == round(D × 16000 / 1000)），未进房/闭麦补零；
+ *   - 方案 v3.1：参考轨来自实时上行，按 **16kHz 原样**保存（不升采样，节省 2/3 存储）；
+ *     离线流水线补洞/对齐时再升到 48k，标注中以 source=ref 标明来源；
  *   - 主备切换：Leader 登记 last_written_rtp_ts，Standby 接管时比对，
  *     **重叠丢弃、空洞标 loss、空窗标 3**。
  *
@@ -14,10 +16,18 @@
  *   - `abs_capture_time`：以首帧的客户端采集时刻锚定（需 SFU 透传该扩展头，
  *     M1 P7 第一项门禁验证；本地参考传输不提供该扩展，仅在合成帧测试中覆盖）。
  */
-import { A, RECORDER, maskLength } from '../../../contracts/index.js';
+import {
+  mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, renameSync,
+} from 'node:fs';
+import { writeFile, readFile, rename } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  A, RECORDER, SESSION, maskLength, refSamples,
+} from '../../../contracts/index.js';
 import { md5Hex } from '../upload/store.js';
 
-const FRAME = A.FRAME_SAMPLES_RAW;
+/** 参考轨帧长：20ms @16k（方案 v3.1：实时链路与参考轨均为 16k） */
+const FRAME = A.LIVE_FRAME_SAMPLES;
 const UINT32 = 0x1_0000_0000;
 
 /**
@@ -34,15 +44,61 @@ export function rtpDelta(a, b) {
 }
 
 /**
+ * 页缓冲复用池（进程级）。落盘完成的页归还池中供新页复用：避免每 30s 每人
+ * 分配/释放 2.88MB 外部内存，降低 V8 major GC 频率（实测与下行转发叠加时
+ * 会造成数百毫秒的事件循环停顿）。池上限 32 页 ≈ 92MB。
+ */
+const PAGE_POOL_MAX = 32;
+/** @type {Map<number, Int16Array[]>} pageSamples → 空闲页 */
+const pagePool = new Map();
+
+function takePage(pageSamples) {
+  const free = pagePool.get(pageSamples);
+  const page = free?.pop();
+  if (page) {
+    page.fill(0);
+    return page;
+  }
+  return new Int16Array(pageSamples);
+}
+
+function returnPage(page) {
+  let free = pagePool.get(page.length);
+  if (!free) {
+    free = [];
+    pagePool.set(page.length, free);
+  }
+  if (free.length < PAGE_POOL_MAX) free.push(page);
+}
+
+/**
  * 分页可增长 Int16 缓冲（避免一次性分配整场内存）。
+ *
+ * 可选**落盘溢出**（spillDir）：已写完的旧页写入磁盘并释放内存，读取时按需回读。
+ * 45 分钟 × 15 人的参考轨（16k）若全驻内存约 1.3GB/场；溢出后每人常驻 ≤ 2 页（≈5.8MB）。
+ * 溢出文件同时是进程崩溃后的恢复来源（见 ReferenceRecorder 构造）。
  */
 class PagedInt16 {
-  /** @param {number} pageSamples */
-  constructor(pageSamples = 1_440_000) {
+  /**
+   * @param {number} [pageSamples]
+   * @param {string|null} [spillDir]
+   */
+  constructor(pageSamples = 1_440_000, spillDir = null) {
     this._pageSamples = pageSamples;
-    /** @type {Int16Array[]} */
+    /** @type {Array<Int16Array|undefined>} */
     this._pages = [];
     this._length = 0;
+    this._spillDir = spillDir;
+    /** @type {Set<number>} 已落盘（不在内存）的页号 */
+    this._spilled = new Set();
+    /**
+     * @type {Map<number, Int16Array>} 正在异步写盘的页（写完前读取仍走内存副本）。
+     * 落盘必须异步：同一会议所有人共享 T0、同一时刻跨页，同步写 N×2.88MB 会让
+     * 事件循环停顿数百毫秒，所有会议的实时语音一起卡顿。
+     */
+    this._spilling = new Map();
+    /** @type {Set<Promise<void>>} 未完成的写盘任务 */
+    this._pending = new Set();
   }
 
   /** @returns {number} */
@@ -50,18 +106,98 @@ class PagedInt16 {
     return this._length;
   }
 
+  /** @returns {number} */
+  get pageSamples() {
+    return this._pageSamples;
+  }
+
+  /** @returns {number} 当前驻留内存的页数（诊断/测试用） */
+  get residentPages() {
+    return this._pages.filter((p) => p !== undefined).length;
+  }
+
+  _pageFile(idx) {
+    return join(this._spillDir, `p${idx}.pcm`);
+  }
+
+  /** @param {number} idx @returns {Int16Array} 从磁盘读回的页（独立拷贝） */
+  _readSpilled(idx) {
+    const b = readFileSync(this._pageFile(idx));
+    const out = new Int16Array(this._pageSamples);
+    out.set(new Int16Array(b.buffer, b.byteOffset, Math.min(b.byteLength >> 1, this._pageSamples)));
+    return out;
+  }
+
   /**
-   * 扩容到至少 n 个采样（新增部分填 0）。
+   * 取页用于写入：已落盘的页读回并重新驻留（迟到帧罕见，代价可接受）。
+   * @param {number} idx
+   * @returns {Int16Array}
+   */
+  _pageForWrite(idx) {
+    while (idx >= this._pages.length) this._pages.push(undefined);
+    let page = this._pages[idx];
+    if (page === undefined) {
+      if (this._spilling.has(idx)) {
+        // 写盘途中又来迟到帧：收回内存副本继续写；写盘完成回调见页已驻留则不标记落盘
+        page = this._spilling.get(idx);
+      } else {
+        page = this._spilled.has(idx) ? this._readSpilled(idx) : takePage(this._pageSamples);
+      }
+      this._spilled.delete(idx);
+      this._pages[idx] = page;
+    }
+    return page;
+  }
+
+  /** @param {number} idx @returns {Int16Array|null} 只读取页；从未写过的页返回 null */
+  _pageForRead(idx) {
+    const page = this._pages[idx];
+    if (page !== undefined) return page;
+    const inflight = this._spilling.get(idx);
+    if (inflight) return inflight;
+    if (this._spilled.has(idx)) return this._readSpilled(idx);
+    return null;
+  }
+
+  /** 异步读回落盘页（独立拷贝）。 */
+  async _readSpilledAsync(idx) {
+    const b = await readFile(this._pageFile(idx));
+    const out = new Int16Array(this._pageSamples);
+    out.set(new Int16Array(b.buffer, b.byteOffset, Math.min(b.byteLength >> 1, this._pageSamples)));
+    return out;
+  }
+
+  /**
+   * sliceRange 的异步版本：落盘页用异步 IO 读回，并在页之间让出事件循环。
+   * @param {number} start
+   * @param {number} end
+   * @returns {Promise<Int16Array>}
+   */
+  async sliceRangeAsync(start, end) {
+    const out = new Int16Array(Math.max(0, end - start));
+    let pos = Math.max(0, start);
+    while (pos < end) {
+      const pageIdx = Math.floor(pos / this._pageSamples);
+      const next = Math.min((pageIdx + 1) * this._pageSamples, end);
+      // 内存页（含在途写盘页）必须同步拷贝：await 期间写盘完成会把页归还复用池并被他处改写
+      let page = this._pages[pageIdx] ?? this._spilling.get(pageIdx) ?? null;
+      if (!page && this._spilled.has(pageIdx)) page = await this._readSpilledAsync(pageIdx);
+      if (page) {
+        const off = pos % this._pageSamples;
+        out.set(page.subarray(off, off + (next - pos)), pos - start);
+      }
+      pos = next;
+      await new Promise((r) => setImmediate(r));
+    }
+    return out;
+  }
+
+  /**
+   * 扩容到至少 n 个采样（新增部分视为 0；不预分配内存）。
    * @param {number} n
    */
   ensure(n) {
-    while (this._length < n) {
-      const pageIdx = Math.floor(this._length / this._pageSamples);
-      if (pageIdx >= this._pages.length) {
-        this._pages.push(new Int16Array(this._pageSamples));
-      }
-      this._length = Math.min(n, (pageIdx + 1) * this._pageSamples);
-    }
+    if (n > this._length) this._length = n;
   }
 
   /**
@@ -77,8 +213,7 @@ class PagedInt16 {
       const abs = pos + written;
       const pageIdx = Math.floor(abs / this._pageSamples);
       const off = abs % this._pageSamples;
-      while (pageIdx >= this._pages.length) this._pages.push(new Int16Array(this._pageSamples));
-      const page = this._pages[pageIdx];
+      const page = this._pageForWrite(pageIdx);
       const n = Math.min(src.length - written, this._pageSamples - off);
       page.set(src.subarray(written, written + n), off);
       written += n;
@@ -92,29 +227,18 @@ class PagedInt16 {
    */
   get(pos) {
     if (pos < 0) return 0;
-    const pageIdx = Math.floor(pos / this._pageSamples);
-    if (pageIdx >= this._pages.length) return 0;
-    return this._pages[pageIdx][pos % this._pageSamples];
+    const page = this._pageForRead(Math.floor(pos / this._pageSamples));
+    return page ? page[pos % this._pageSamples] : 0;
   }
 
   /** @returns {Int16Array} 连续视图（拷贝） */
   toArray() {
-    const out = new Int16Array(this._length);
-    let off = 0;
-    for (const p of this._pages) {
-      const n = Math.min(p.length, this._length - off);
-      if (n <= 0) break;
-      out.set(p.subarray(0, n), off);
-      off += n;
-    }
-    return out;
+    return this.sliceRange(0, this._length);
   }
 
   /**
-   * 把 [start, end) 区间拷出为独立数组：未分配/越界部分补零。
-   *
-   * 与 `toArray().subarray()` 的区别：**不物化整场缓冲**。45 分钟会话的整场
-   * 缓冲为 129,600,000 采样（≈259MB），按 part 落盘时只需一次拷出一个 part。
+   * 把 [start, end) 区间拷出为独立数组：未写入/越界部分补零。
+   * 不物化整场缓冲：落盘页逐页回读。
    *
    * @param {number} start
    * @param {number} end 不含
@@ -125,18 +249,84 @@ class PagedInt16 {
     let pos = Math.max(0, start);
     while (pos < end) {
       const pageIdx = Math.floor(pos / this._pageSamples);
-      const page = this._pages[pageIdx];
-      if (page === undefined) {
-        // 该页从未分配 → 保持 0，直接跳到下一页边界
-        pos = Math.min((pageIdx + 1) * this._pageSamples, end);
-        continue;
+      const next = Math.min((pageIdx + 1) * this._pageSamples, end);
+      const page = this._pageForRead(pageIdx);
+      if (page) {
+        const off = pos % this._pageSamples;
+        out.set(page.subarray(off, off + (next - pos)), pos - start);
       }
-      const off = pos % this._pageSamples;
-      const n = Math.min(end - pos, this._pageSamples - off);
-      out.set(page.subarray(off, off + n), pos - start);
-      pos += n;
+      pos = next;
     }
     return out;
+  }
+
+  /**
+   * 把页号 < limit 的驻留页写盘并释放（无 spillDir 时不做任何事）。
+   * @param {number} limit
+   * @returns {number} 本次落盘页数
+   */
+  spillBelow(limit) {
+    if (!this._spillDir) return 0;
+    let n = 0;
+    for (let i = 0; i < Math.min(limit, this._pages.length); i += 1) {
+      const page = this._pages[i];
+      if (page === undefined || this._spilling.has(i)) continue;
+      mkdirSync(this._spillDir, { recursive: true });
+      this._pages[i] = undefined;
+      this._spilling.set(i, page);
+      const file = this._pageFile(i);
+      const tmp = `${file}.tmp`;
+      const job = writeFile(tmp, Buffer.from(page.buffer, page.byteOffset, page.byteLength))
+        .then(() => rename(tmp, file))
+        .then(() => {
+          // 写盘期间若被迟到帧收回驻留，则内存副本为准，不标记落盘
+          if (this._pages[i] === undefined) {
+            this._spilled.add(i);
+            this._spilling.delete(i);
+            returnPage(page);   // 已安全落盘：缓冲归还复用池
+          }
+        })
+        .catch(() => {
+          // 写盘失败：页退回内存（宁可多占内存也不丢音频）
+          if (this._pages[i] === undefined) this._pages[i] = page;
+        })
+        .finally(() => {
+          this._spilling.delete(i);
+          this._pending.delete(job);
+        });
+      this._pending.add(job);
+      n += 1;
+    }
+    return n;
+  }
+
+  /** 等待全部在途写盘完成。 */
+  async drain() {
+    while (this._pending.size > 0) await Promise.all([...this._pending]);
+  }
+
+  /** 从 spillDir 登记已有落盘页（进程重启恢复）。 @returns {number} 页数 */
+  adoptSpilled() {
+    if (!this._spillDir || !existsSync(this._spillDir)) return 0;
+    let n = 0;
+    for (const name of readdirSync(this._spillDir)) {
+      const m = /^p(\d+)\.pcm$/.exec(name);
+      if (!m) continue;
+      const idx = Number(m[1]);
+      if (this._pages[idx] !== undefined) continue;
+      this._spilled.add(idx);
+      this._length = Math.max(this._length, (idx + 1) * this._pageSamples);
+      n += 1;
+    }
+    return n;
+  }
+
+  /** 释放全部内存与落盘文件（调用方须先 await drain()，否则在途写盘可能重建文件）。 */
+  release() {
+    this._pages = [];
+    this._spilled.clear();
+    this._spilling.clear();
+    if (this._spillDir) rmSync(this._spillDir, { recursive: true, force: true });
   }
 }
 
@@ -151,10 +341,11 @@ export class ReferenceRecorder {
    * @param {number} opts.t0MonoMs 会话 T0（单调时钟）
    * @param {'arrival'|'abs_capture_time'} [opts.anchorMode]
    * @param {number} [opts.partNo]
+   * @param {string|null} [opts.spillDir] 旧页落盘目录（null = 全驻内存，测试默认）
    */
   constructor({
     sessionId, speakerId, sampleRate, store, clock, t0MonoMs,
-    anchorMode = 'arrival', partNo = 1,
+    anchorMode = 'arrival', partNo = 1, spillDir = null,
   }) {
     this.sessionId = sessionId;
     this.speakerId = speakerId;
@@ -167,10 +358,16 @@ export class ReferenceRecorder {
 
     /** @type {Int16Array|null} */
     this._pcm = null;
-    this._buf = new PagedInt16();
+    this._spillDir = spillDir;
+    this._buf = new PagedInt16(undefined, spillDir);
     /** @type {Uint8Array|null} */
     this._mask = null;
     this._maskLen = 0;
+    /** 下一次检查落盘的页号（写入头每跨过一页检查一次） */
+    this._spillCheckPage = 0;
+    /** @type {number} 从落盘目录恢复的页数（>0 表示进程重启后接续录制） */
+    this.restoredPages = this._buf.adoptSpilled();
+    if (this.restoredPages > 0) this._restoreMask();
 
     /** @type {number|null} 首帧 RTP 时间戳 */
     this._firstRtpTs = null;
@@ -197,6 +394,8 @@ export class ReferenceRecorder {
     this.lossFrames = 0;
     /** @type {number} */
     this.plcFrames = 0;
+    /** @type {number} 客户端因闭麦未上行、按数字静音记入的帧数 */
+    this.mutedFrames = 0;
     /** @type {boolean} */
     this._finalized = false;
   }
@@ -248,6 +447,12 @@ export class ReferenceRecorder {
       return { placed: pos, skipped: true, reason: 'overlap' };
     }
 
+    // ── 越过会话硬上限的帧：丢弃。防止异常/恶意 rtpTs 跳变把缓冲撑到数 GB ──
+    const maxPos = Math.ceil(((SESSION.MAX_SEC * 1000 + SESSION.CLOSE_TOLERANCE_MS) * this.sampleRate) / 1000);
+    if (pos > maxPos) {
+      return { placed: pos, skipped: true, reason: 'beyond_max' };
+    }
+
     // ── 整帧早于 T0：丢弃（不写盘、不标掩码），仅推进 RTP/seq 跟踪 ──
     if (pos + FRAME <= 0) {
       this._lastRtpTs = frame.rtpTs;
@@ -270,12 +475,28 @@ export class ReferenceRecorder {
     // ── 序列号缺口 → 空洞标 loss（补零） ──
     // 切换后的首帧不按 seq 缺口标 loss：空窗已由 recorder_gap 覆盖，
     // 否则同一段空洞会被 recorder_gap 与 loss 重复标注。
+    //
+    // 闭麦不上行：客户端在恢复上行的首帧声明 mutedFrames（紧邻本帧之前因闭麦而
+    // 未发送的帧数）。这部分是**数字静音**而非丢包：音频保持零、掩码记 MASK_OK，
+    // 与此前客户端发送全零帧时的参考轨逐位一致。缺口中更早的部分仍按 loss 处理
+    // （mutedFrames 只能解释紧邻本帧的那一段，钳到 seq 缺口之内，防伪造）。
     if (this._lastSeq !== null && !justSwitched) {
       const seqGap = frame.seq - this._lastSeq;
       if (seqGap > 1) {
-        const gapFrames = Math.min(seqGap - 1, RECORDER.MAX_SEQ_GAP_FRAMES);
-        this._markGap(pos - gapFrames * FRAME, gapFrames * FRAME, RECORDER.MASK_LOSS);
-        this.lossFrames += gapFrames;
+        const declared = Number.isInteger(frame.mutedFrames) && frame.mutedFrames > 0
+          ? frame.mutedFrames : 0;
+        const muted = Math.min(declared, seqGap - 1);
+        if (muted > 0) {
+          this._markRange(pos - muted * FRAME, muted * FRAME, RECORDER.MASK_OK);
+          this.mutedFrames += muted;
+        }
+        const lost = seqGap - 1 - muted;
+        if (lost > 0) {
+          const gapFrames = Math.min(lost, RECORDER.MAX_SEQ_GAP_FRAMES);
+          const lossEnd = pos - muted * FRAME;
+          this._markGap(lossEnd - gapFrames * FRAME, gapFrames * FRAME, RECORDER.MASK_LOSS);
+          this.lossFrames += gapFrames;
+        }
       }
     }
 
@@ -296,7 +517,52 @@ export class ReferenceRecorder {
     this._lastWrittenPos = Math.max(this._lastWrittenPos ?? 0, dstPos + n);
     this.lastWrittenRtpTs = frame.rtpTs;
     this.framesWritten += 1;
+    this._maybeSpill(dstPos);
     return { placed: pos, skipped: false };
+  }
+
+  /**
+   * 写入头跨页时，把"当前页之前 1 页"以前的旧页落盘（保留 2 页供迟到帧 / 主备重叠）。
+   * @param {number} headPos
+   */
+  _maybeSpill(headPos) {
+    if (!this._spillDir) return;
+    const page = Math.floor(headPos / this._buf.pageSamples);
+    if (page < this._spillCheckPage) return;
+    this._spillCheckPage = page + 1;
+    if (this._buf.spillBelow(page - 1) > 0) {
+      // 掩码快照必须在页数据落盘**之后**写：否则崩溃时掩码标 OK 而页文件缺失，
+      // 恢复出的是"标记正常的静音"——比标 loss 更糟（验收无法识别）
+      // 且只覆盖**已落盘的页**：内存中的页崩溃即丢，其掩码若被持久化为 OK 同样会误导验收
+      const limitFrames = Math.floor(((page - 1) * this._buf.pageSamples) / FRAME);
+      const jobs = [...this._buf._pending];
+      Promise.all(jobs).then(() => this._persistMask(limitFrames)).catch(() => {});
+    }
+  }
+
+  _maskFile() {
+    return join(this._spillDir, 'mask.bin');
+  }
+
+  /** 掩码随落盘页一起持久化（很小：45 分钟 ≈ 135KB），供崩溃恢复。 */
+  _persistMask(limitFrames = this._maskLen) {
+    if (!this._mask || this._released) return;
+    mkdirSync(this._spillDir, { recursive: true });
+    const tmp = `${this._maskFile()}.tmp`;
+    const n = Math.min(this._maskLen, limitFrames);
+    writeFileSync(tmp, Buffer.from(this._mask.buffer, this._mask.byteOffset, n));
+    renameSync(tmp, this._maskFile());
+  }
+
+  _restoreMask() {
+    try {
+      const b = readFileSync(this._maskFile());
+      this._mask = new Uint8Array(b);
+      this._maskLen = b.length;
+      // 掩码之后的区间（崩溃前仍在内存、未落盘）默认 loss：由 _markRange 扩容时填充
+    } catch {
+      // 无掩码快照：落盘页内容保留，但区间按 loss 处理（默认值）
+    }
   }
 
   /**
@@ -448,7 +714,17 @@ export class ReferenceRecorder {
       partNo += 1;
     }
     this._finalized = true;
+    await this.release();
     return out;
+  }
+
+  /** 释放缓冲（内存 + 落盘文件）。finalize 后调用；多会议长期运行防内存泄漏。 */
+  async release() {
+    await this._buf.drain();
+    this._released = true;
+    this._buf.release();
+    this._mask = null;
+    this._maskLen = 0;
   }
 
   /**
@@ -466,8 +742,8 @@ export class ReferenceRecorder {
     }
     const partLen = partEndSample - partStartSample;
 
-    // 只拷出本 part 区间（超出区间截断、不足补零），不物化整场缓冲
-    const out = this._buf.sliceRange(partStartSample, partEndSample);
+    // 只拷出本 part 区间（超出区间截断、不足补零），不物化整场缓冲；异步读盘不阻塞事件循环
+    const out = await this._buf.sliceRangeAsync(partStartSample, partEndSample);
 
     // 掩码：按 part 区间裁剪，长度 = ceil(partLen / FRAME)
     const mLen = maskLength(partLen);
@@ -483,16 +759,18 @@ export class ReferenceRecorder {
     const objectKey = `ref/${this.sessionId}/${this.speakerId}_p${partNo}.pcm`;
     const maskObjectKey = `ref/${this.sessionId}/${this.speakerId}_p${partNo}.mask`;
 
+    const pcmMd5 = md5Hex(pcmBytes);
+    const maskMd5 = md5Hex(maskBytes);
     await this._store.put(objectKey, pcmBytes, {
       'sample-rate': String(this.sampleRate),
       'sample-count': String(partLen),
       part: String(partNo),
-      md5: md5Hex(pcmBytes),
+      md5: pcmMd5,
     });
     await this._store.put(maskObjectKey, maskBytes, {
       'mask-length': String(mLen),
       part: String(partNo),
-      md5: md5Hex(maskBytes),
+      md5: maskMd5,
     });
 
     return {
@@ -503,8 +781,8 @@ export class ReferenceRecorder {
       sample_count: partLen,
       mask_length: mLen,
       t0_offset_ms: Math.round((partStartSample * 1000) / this.sampleRate),
-      md5: md5Hex(pcmBytes),
-      mask_md5: md5Hex(maskBytes),
+      md5: pcmMd5,
+      mask_md5: maskMd5,
     };
   }
 
@@ -515,6 +793,7 @@ export class ReferenceRecorder {
       framesWritten: this.framesWritten,
       lossFrames: this.lossFrames,
       plcFrames: this.plcFrames,
+      mutedFrames: this.mutedFrames,
       anchorMode: this.anchorMode,
       anchorSample: this._anchorSample,
       bufferedSamples: this._buf.length,
@@ -531,10 +810,14 @@ export class RecorderRegistry {
    * @param {Object} deps
    * @param {import('../upload/store.js').ObjectStore} deps.store
    * @param {import('../orchestrator/clock.js').MonotonicClock} deps.clock
+   * @param {string|null} [deps.spoolRoot] 参考轨旧页落盘根目录（生产必配；null = 全驻内存）
    */
-  constructor({ store, clock }) {
+  constructor({ store, clock, spoolRoot = null }) {
     this._store = store;
     this._clock = clock;
+    this._spoolRoot = spoolRoot;
+    /** @type {Map<string, Promise<unknown>>} sessionId → finalize 串行链 */
+    this._finalizeChain = new Map();
     /** @type {Map<string, Map<string, ReferenceRecorder>>} sessionId → speakerId → recorder */
     this._bySession = new Map();
     /** @type {Map<string, object>} sessionId → recorderInfo */
@@ -554,10 +837,10 @@ export class RecorderRegistry {
     if (!this._bySession.has(sessionId)) this._bySession.set(sessionId, new Map());
     const m = this._bySession.get(sessionId);
     if (!m.has(speakerId)) {
-      m.set(speakerId, new ReferenceRecorder({
-        sessionId, speakerId, sampleRate: A.RAW_SAMPLE_RATE,
-        store: this._store, clock: this._clock, t0MonoMs, anchorMode,
-      }));
+      if (this._finalized.get(sessionId)?.has(speakerId)) {
+        throw new Error(`参考轨已 finalize，拒绝写入：${sessionId}/${speakerId}`);
+      }
+      m.set(speakerId, this._newRecorder(sessionId, speakerId, t0MonoMs, anchorMode));
     }
     return m.get(speakerId);
   }
@@ -616,24 +899,103 @@ export class RecorderRegistry {
   /**
    * 结束 session：把所有录制器按 part 区间落盘。
    *
-   * 参考轨整场等长：各 part 的 `sample_count` 之和 == round(D × 48000 / 1000)
+   * 参考轨整场等长：各 part 的 `sample_count` 之和 == round(D × 16000 / 1000)
    * （方案 §2.2 不变量 3）。长会话按 `RECORDER.MAX_SAMPLES_PER_PART` 切成多个 part。
    *
    * @param {string} sessionId
    * @param {number} durationMs
    * @returns {Promise<Map<string, Array<object>>>} speakerId → RefPartMeta[]
    */
-  async finalizeSession(sessionId, durationMs) {
-    const m = this._bySession.get(sessionId);
-    if (!m) return new Map();
-    const totalSamples = Math.round((durationMs * A.RAW_SAMPLE_RATE) / 1000);
-    /** @type {Map<string, Array<object>>} */
-    const out = new Map();
-    for (const [speakerId, rec] of m.entries()) {
-      out.set(speakerId, await rec.finalizeAll({ totalSamples }));
+  async finalizeSession(sessionId, durationMs, speakerIds = []) {
+    // 同一 session 的 finalize 串行执行：tick / end / manifest / 自动关房可能并发触发
+    const prev = this._finalizeChain.get(sessionId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => this._finalizeNow(sessionId, durationMs, speakerIds));
+    this._finalizeChain.set(sessionId, next);
+    return next;
+  }
+
+  /**
+   * 幂等 finalize：已 finalize 的说话人跳过；内存中无录制器的说话人
+   * （进程重启丢失 / 从未发送媒体帧）从落盘页恢复，或产出整场"全 loss"参考轨，
+   * 保证 manifest 不变量 I3（参考轨整场等长）对每名说话人都成立。
+   */
+  async _finalizeNow(sessionId, durationMs, speakerIds) {
+    const totalSamples = refSamples(durationMs);
+    const done = this._finalized.get(sessionId) ?? new Map();
+    this._finalized.set(sessionId, done);
+    const m = this._bySession.get(sessionId) ?? new Map();
+    const ids = new Set([...m.keys(), ...speakerIds, ...this._spooledSpeakers(sessionId)]);
+    // 领导权时间线在录制器释放前固化
+    this.recorderInfo(sessionId);
+    for (const speakerId of [...ids].sort()) {
+      if (done.has(speakerId)) continue;
+      const rec = m.get(speakerId) ?? this._newRecorder(sessionId, speakerId, 0, 'arrival');
+      const parts = await rec.finalizeAll({ totalSamples });
+      await this._store.put(
+        `ref/${sessionId}/${speakerId}.done.json`,
+        Buffer.from(JSON.stringify({ total_samples: totalSamples, parts }), 'utf8'),
+      );
+      done.set(speakerId, parts);
+      m.delete(speakerId);
     }
-    this._finalized.set(sessionId, out);
-    return out;
+    this._bySession.delete(sessionId);
+    await this._store.put(
+      `ref/${sessionId}/recorder.json`,
+      Buffer.from(JSON.stringify(this._infoFor(sessionId)), 'utf8'),
+    );
+    if (this._spoolRoot) rmSync(join(this._spoolRoot, sessionId), { recursive: true, force: true });
+    return new Map(done);
+  }
+
+  /**
+   * 进程启动时从对象存储恢复已 finalize 的参考轨索引与领导权时间线。
+   * 只认 `.done.json` 完成标记：finalize 中途崩溃的说话人不会被误认为完整。
+   * @returns {Promise<number>} 恢复的说话人数
+   */
+  async rehydrate() {
+    let n = 0;
+    for (const key of await this._store.list('ref/')) {
+      const mm = /^ref\/([^/]+)\/([^/]+)\.done\.json$/.exec(key);
+      const mi = /^ref\/([^/]+)\/recorder\.json$/.exec(key);
+      try {
+        if (mm) {
+          const { parts } = JSON.parse((await this._store.get(key)).toString('utf8'));
+          if (!this._finalized.has(mm[1])) this._finalized.set(mm[1], new Map());
+          this._finalized.get(mm[1]).set(mm[2], parts);
+          n += 1;
+        } else if (mi) {
+          this._info.set(mi[1], JSON.parse((await this._store.get(key)).toString('utf8')));
+        }
+      } catch {
+        // 损坏的标记文件：忽略，该说话人将在下次 finalize 时重新落盘
+      }
+    }
+    return n;
+  }
+
+  /** @returns {string[]} 落盘目录里存在的说话人（进程重启前在录） */
+  _spooledSpeakers(sessionId) {
+    if (!this._spoolRoot) return [];
+    const dir = join(this._spoolRoot, sessionId);
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
+  }
+
+  _newRecorder(sessionId, speakerId, t0MonoMs, anchorMode) {
+    return new ReferenceRecorder({
+      sessionId, speakerId, sampleRate: A.LIVE_SAMPLE_RATE,
+      store: this._store, clock: this._clock, t0MonoMs, anchorMode,
+      spillDir: this._spoolRoot ? join(this._spoolRoot, sessionId, speakerId) : null,
+    });
+  }
+
+  /** 诊断：当前驻留内存的参考轨页数（各会话合计）。 */
+  residentPages() {
+    let n = 0;
+    for (const m of this._bySession.values()) {
+      for (const r of m.values()) n += r._buf.residentPages;
+    }
+    return n;
   }
 
   /**

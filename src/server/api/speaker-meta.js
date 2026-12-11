@@ -114,6 +114,8 @@ export class SpeakerMetaStore {
       recording_segments: validateSegments(raw.recording_segments),
       mute_events: validateEventArray(raw.mute_events, 'mute_events'),
       buffer_overflow_events: validateEventArray(raw.buffer_overflow_events, 'buffer_overflow_events'),
+      device_switch_events: validateEventArray(raw.device_switch_events, 'device_switch_events'),
+      mic_device_label: raw.mic_device_label == null ? null : String(raw.mic_device_label).slice(0, 200),
     };
 
     if (!this._bySession.has(sessionId)) this._bySession.set(sessionId, new Map());

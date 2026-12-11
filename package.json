@@ -5,7 +5,7 @@
   "type": "module",
   "description": "多说话人全双工音频采集系统（基线：方案 v3.0）",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "test": "node --test \"tests/unit/**/*.mjs\"",
@@ -14,6 +14,8 @@
     "test:py:integration": "python -m pytest tests/integration -q",
     "test:all": "node --test \"tests/**/*.mjs\" && python -m pytest -q",
     "pipeline": "python -m src.pipeline.cli",
-    "serve": "node src/server/api/main.js"
+    "serve": "node src/server/api/main.js",
+    "loadtest": "node scripts/loadtest.mjs",
+    "test:e2e": "node tests/e2e/browser_e2e.mjs"
   }
 }

@@ -16,7 +16,7 @@ import {
 } from '../../src/server/manifest/builder.js';
 import { FakeClock } from '../../src/server/orchestrator/clock.js';
 import { SessionOrchestrator, State } from '../../src/server/orchestrator/session.js';
-import { A, CHUNK, SESSION, refSamplesRaw, targetSamples16k, maskLength } from '../../contracts/index.js';
+import { A, CHUNK, SESSION, refSamples, targetSamples, maskLength } from '../../contracts/index.js';
 
 // ───────────────────────── 对象存储 ─────────────────────────
 
@@ -209,10 +209,10 @@ test('§2.2 chunkObjectKey 命名格式', () => {
  */
 function minimalManifest(over = {}) {
   const durationMs = 1000;                       // 1 秒
-  const n16 = targetSamples16k(durationMs);      // 16000
-  const refN = refSamplesRaw(durationMs);        // 48000
+  const nOut = targetSamples(durationMs);      // 48000（交付 48k）
+  const refN = refSamples(durationMs);        // 16000（参考轨 16k）
   return {
-    schema_version: '1.0',
+    schema_version: '2.0',
     session_id: 's1',
     topic: 't',
     topic_prompt: '',
@@ -222,7 +222,9 @@ function minimalManifest(over = {}) {
     t0_mono_ms: 0,
     t_end_mono_ms: durationMs,
     duration_ms: durationMs,
-    target_samples_16k: n16,
+    target_samples: nOut,
+    sample_rate: 48000,
+    ref_sample_rate: 16000,
     anchor_mode: 'arrival',
     speakers: [{
       speaker_id: 'spk01',
@@ -235,7 +237,7 @@ function minimalManifest(over = {}) {
       }],
       ref_parts: [{
         part: 1, object_key: 'ref/s1/spk01_p1.pcm', mask_object_key: 'ref/s1/spk01_p1.mask',
-        sample_rate: 48000, sample_count: refN, mask_length: maskLength(refN),
+        sample_rate: 16000, sample_count: refN, mask_length: maskLength(refN),
         t0_offset_ms: 0, md5: 'y',
       }],
     }],
@@ -256,10 +258,10 @@ test('§2.2 I1：duration_ms 与 t_end − t0 不一致 → 拒绝', () => {
 test('§2.2 I1：duration_ms 超过 45min 硬上限 → 拒绝', () => {
   const d = SESSION.MAX_SEC * 1000 + 1;
   const m = minimalManifest({
-    t_end_mono_ms: d, duration_ms: d, target_samples_16k: targetSamples16k(d),
+    t_end_mono_ms: d, duration_ms: d, target_samples: targetSamples(d),
   });
-  m.speakers[0].ref_parts[0].sample_count = refSamplesRaw(d);
-  m.speakers[0].ref_parts[0].mask_length = maskLength(refSamplesRaw(d));
+  m.speakers[0].ref_parts[0].sample_count = refSamples(d);
+  m.speakers[0].ref_parts[0].mask_length = maskLength(refSamples(d));
   m.speakers[0].recording_segments[0].audio_sample_index_end = 48000;
   m.speakers[0].local_chunks[0].sample_count = 48000;
   assert.throws(() => assertManifestInvariants(m), (e) => e.invariant === 'I1');
@@ -270,12 +272,12 @@ test('§2.2 I1：t0/t_end 缺失 → 拒绝', () => {
   assert.throws(() => assertManifestInvariants(m), (e) => e.invariant === 'I1');
 });
 
-test('§2.2 I2：target_samples_16k 计算错误 → 拒绝', () => {
-  const m = minimalManifest({ target_samples_16k: 12345 });
+test('§2.2 I2：target_samples 计算错误 → 拒绝', () => {
+  const m = minimalManifest({ target_samples: 12345 });
   assert.throws(() => assertManifestInvariants(m), (e) => e.invariant === 'I2');
 });
 
-test('§2.2 I3：参考轨采样点数之和 ≠ round(D×48000/1000) → 拒绝', () => {
+test('§2.2 I3：参考轨采样点数之和 ≠ round(D×16000/1000) → 拒绝', () => {
   const m = minimalManifest();
   m.speakers[0].ref_parts[0].sample_count = 47000;
   m.speakers[0].ref_parts[0].mask_length = maskLength(47000);
@@ -339,7 +341,7 @@ test('§2.2 I6：分段长度非正 → 拒绝', () => {
 });
 
 test('§2.2 违反多条不变量时全部列出', () => {
-  const m = minimalManifest({ duration_ms: 999, target_samples_16k: 1 });
+  const m = minimalManifest({ duration_ms: 999, target_samples: 1 });
   try {
     assertManifestInvariants(m);
     assert.fail('应当抛出');
@@ -375,7 +377,7 @@ test('§2.2 ManifestBuilder 汇总 session + 分片 + 参考轨', async () => {
   const fakeRecorders = {
     partsFor: () => [{
       part: 1, object_key: 'ref/s1/spk01_p1.pcm', mask_object_key: 'ref/s1/spk01_p1.mask',
-      sample_rate: 48000, sample_count: 48000, mask_length: maskLength(48000),
+      sample_rate: 16000, sample_count: 16000, mask_length: maskLength(16000),
       t0_offset_ms: 0, md5: 'y',
     }],
     recorderInfo: () => ({ leader_identity: '__recorder__leader', parts: [], switchovers: [] }),
@@ -395,11 +397,19 @@ test('§2.2 ManifestBuilder 汇总 session + 分片 + 参考轨', async () => {
     recording_segments: [{ segment_id: 1, audio_sample_index_start: 0, audio_sample_index_end: 48000 }],
     mute_events: [],
     buffer_overflow_events: [],
+    mic_device_label: 'USB Mic',
+    device_switch_events: [{ audio_sample_index: 24000, wall_ms: 1, from_label: 'USB Mic', to_label: 'Headset', reason: 'user' }],
   }]);
 
+  assert.equal(m.speakers[0].mic_device_label, 'USB Mic', '入会麦克风进 manifest');
+  assert.deepEqual(m.speakers[0].device_switch_events.map((e) => e.audio_sample_index), [24000],
+    '会中换麦事件原样进 manifest');
   assert.equal(m.session_id, 's1');
   assert.equal(m.duration_ms, 1000);
-  assert.equal(m.target_samples_16k, 16000);
+  assert.equal(m.target_samples, 48000);
+  assert.equal(m.schema_version, '2.0');
+  assert.equal(m.sample_rate, 48000);
+  assert.equal(m.ref_sample_rate, 16000);
   assert.equal(m.anchor_mode, 'arrival');
   assert.equal(m.speakers.length, 1);
   assert.equal(m.speakers[0].speaker_id, 'spk01');
@@ -440,8 +450,8 @@ test('§2.2 ManifestBuilder：分片缺失导致 I4 违反时拒绝产出', asyn
   const uploads = new ChunkUploadService({ store: new InMemoryObjectStore() });
   const fakeRecorders = {
     partsFor: () => [{
-      part: 1, object_key: 'r', mask_object_key: 'm', sample_rate: 48000,
-      sample_count: 48000, mask_length: maskLength(48000), t0_offset_ms: 0, md5: 'y',
+      part: 1, object_key: 'r', mask_object_key: 'm', sample_rate: 16000,
+      sample_count: 16000, mask_length: maskLength(16000), t0_offset_ms: 0, md5: 'y',
     }],
     recorderInfo: () => ({ leader_identity: null, parts: [], switchovers: [] }),
   };

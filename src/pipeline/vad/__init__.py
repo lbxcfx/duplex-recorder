@@ -47,19 +47,32 @@ class EnergyVad:
             return np.zeros(0, dtype=bool)
         f = max(1, sr * _ENERGY_FRAME_MS // 1000)
         nf = (n + f - 1) // f
-        padded = np.zeros(nf * f, dtype=np.float64)
-        padded[:n] = x.astype(np.float64) / 32768.0
-        frames = padded.reshape(nf, f)
-        rms = np.sqrt(np.mean(frames * frames, axis=1))
-        db = 20.0 * np.log10(np.maximum(rms, 1e-12))
+        # 分块计算帧 RMS（不物化整场 float64 副本，峰值内存 O(块长)）
+        scale = 32768.0 if x.dtype == np.int16 else 1.0
+        db = np.empty(nf, dtype=np.float64)
+        blk_frames = 1 << 14
+        for fs in range(0, nf, blk_frames):
+            fe = min(nf, fs + blk_frames)
+            seg = x[fs * f:fe * f].astype(np.float64) / scale
+            if len(seg) < (fe - fs) * f:   # 末帧零填充
+                seg = np.concatenate([seg, np.zeros((fe - fs) * f - len(seg))])
+            frames = seg.reshape(fe - fs, f)
+            rms = np.sqrt(np.mean(frames * frames, axis=1))
+            db[fs:fe] = 20.0 * np.log10(np.maximum(rms, 1e-12))
         active = db >= self.threshold_dbfs
-        # hangover：语音结束后延续一段，避免字间停顿切碎
+        # hangover：语音结束后延续 hang 帧（向量化：前向滑动最大值）
         hang = max(0, self.hangover_ms // _ENERGY_FRAME_MS)
-        if hang > 0:
-            idx = np.flatnonzero(active)
-            for i in idx:
-                active[i:min(nf, i + hang + 1)] = True
+        if hang > 0 and np.any(active):
+            active = _extend_forward(active, hang)
         return np.repeat(active, f)[:n]
+
+
+def _extend_forward(active: np.ndarray, hang: int) -> np.ndarray:
+    """active[j] = any(active[j−hang .. j])（向前延续 hang 帧）。"""
+    c = np.concatenate([[0], np.cumsum(active.astype(np.int64))])
+    j = np.arange(len(active))
+    lo = np.maximum(0, j - hang)
+    return (c[j + 1] - c[lo]) > 0
 
 
 def speech_seconds(mask: np.ndarray, sr: int) -> float:
@@ -125,97 +138,168 @@ def _runs(mask: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(starts, ends))
 
 
+# 交付标注中每类交互事件的上限（防止长会/高重叠场景标注体积失控）；
+# 超出部分只计数不展开，annotation 中以 *_truncated 标明。
+MAX_EVENTS_PER_TYPE = 20000
+
+
+def _merge_intervals(iv: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    """合并区间 → (starts, ends) 升序，供 bisect 判定点是否落在禁区内。"""
+    if not iv:
+        return [], []
+    iv = sorted(iv)
+    starts, ends = [iv[0][0]], [iv[0][1]]
+    for a, b in iv[1:]:
+        if a <= ends[-1]:
+            ends[-1] = max(ends[-1], b)
+        else:
+            starts.append(a)
+            ends.append(b)
+    return starts, ends
+
+
 def interaction_stats(tracks: dict[str, np.ndarray], vad: VadEngine, sr: int,
                       rtt: dict[str, float], anchor_mode: str,
                       anchor_per_speaker: dict[str, str] | None = None,
                       excluded_boundaries: dict[str, list[tuple[int, int]]] | None = None,
+                      masks: dict[str, np.ndarray] | None = None,
+                      max_events: int = MAX_EVENTS_PER_TYPE,
                       ) -> InteractionStats:
     """重叠率 / 打断 / 回应延迟分布（Q9：自动产出，不作硬卡点）。
 
     - excluded_boundaries：每轨禁用区间（低置信轨整轨、开关麦/拼接边界 ±200ms），
       这些区间内的事件不计入打断/回应延迟（§4.2）。
     - anchor_mode == 'mixed' 时用 anchor_per_speaker 逐事件解析。
+    - masks：可选，调用方已算好的逐采样 VAD（避免重复计算）。
+
+    复杂度：每对说话人 O((Ra + Rb)·log R)（双指针 / 二分），不再是 O(Ra·Rb)。
+    每类事件最多展开 max_events 条（计数仍为全量）。
     """
+    import bisect
     ids = sorted(tracks)
-    masks = {sid: vad.speech_mask(tracks[sid], sr) for sid in ids}
+    if masks is None:
+        masks = {sid: vad.speech_mask(tracks[sid], sr) for sid in ids}
     runs = {sid: _runs(masks[sid]) for sid in ids}
     n = len(next(iter(tracks.values()))) if tracks else 0
     stats = InteractionStats()
     if n == 0 or len(ids) < 2:
         return stats
 
-    excluded = excluded_boundaries or {}
+    excl = {sid: _merge_intervals(list((excluded_boundaries or {}).get(sid, [])))
+            for sid in ids}
 
     def _allowed(sid: str, pos: int) -> bool:
-        return not any(a <= pos < b for a, b in excluded.get(sid, []))
+        starts, ends = excl[sid]
+        i = bisect.bisect_right(starts, pos) - 1
+        return not (i >= 0 and pos < ends[i])
 
-    # 重叠率：≥2 人同时说话的时间 / 任一人说话的时间
-    active_count = np.zeros(n, dtype=np.int8)
-    for sid in ids:
-        active_count += masks[sid].astype(np.int8)
-    any_speech = np.count_nonzero(active_count >= 1)
-    overlap = np.count_nonzero(active_count >= 2)
+    # 重叠率：≥2 人同时说话的时间 / 任一人说话的时间（分块计数，uint8 足够 17 人）
+    any_speech = 0
+    overlap = 0
+    blk = 1 << 22
+    for s in range(0, n, blk):
+        e = min(n, s + blk)
+        cnt = np.zeros(e - s, dtype=np.uint8)
+        for sid in ids:
+            cnt += masks[sid][s:e]
+        any_speech += int(np.count_nonzero(cnt >= 1))
+        overlap += int(np.count_nonzero(cnt >= 2))
     stats.overlap_ratio = float(overlap) / float(any_speech) if any_speech else 0.0
 
-    # 重叠事件（两人区间求交）
+    # 重叠事件（两人区间求交：双指针归并）
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:
-            for sa, ea in runs[a]:
-                for sb, eb in runs[b]:
-                    s, e = max(sa, sb), min(ea, eb)
-                    if e > s:
-                        stats.overlaps.append({
-                            "type": "overlap", "start": s / sr, "end": e / sr,
-                            "speakers": [a, b],
-                        })
+            ra, rb = runs[a], runs[b]
+            p = q = 0
+            while p < len(ra) and q < len(rb):
+                s, e = max(ra[p][0], rb[q][0]), min(ra[p][1], rb[q][1])
+                if e > s and len(stats.overlaps) < max_events:
+                    stats.overlaps.append({
+                        "type": "overlap", "start": s / sr, "end": e / sr,
+                        "speakers": [a, b],
+                    })
+                if ra[p][1] <= rb[q][1]:
+                    p += 1
+                else:
+                    q += 1
 
-    # 打断：B 起说时刻落在 A 的语音区间内部（非边界），且 A 随后短时间内停说
-    interrupt_max_lag = int(0.5 * sr)  # A 在 B 起说后 500ms 内停说 → 记打断
+    # 打断：B 起说时刻落在 A 的语音区间内部（非边界），且 A 在 500ms 内停说
+    interrupt_max_lag = int(0.5 * sr)
+    starts_of = {sid: [r[0] for r in runs[sid]] for sid in ids}
+    count = 0
     for a in ids:
         for b in ids:
             if a == b:
                 continue
+            sb_list = starts_of[b]
             for sa, ea in runs[a]:
-                for sb, _eb in runs[b]:
-                    if sa < sb < ea and _allowed(a, sb) and _allowed(b, sb):
-                        if ea - sb <= interrupt_max_lag:
+                lo = max(sa, ea - interrupt_max_lag)
+                # 满足 sa < sb < ea 且 ea − sb ≤ lag ⇔ sb ∈ (max(sa, ea−lag−1), ea)
+                j = bisect.bisect_left(sb_list, lo)
+                while j < len(sb_list) and sb_list[j] < ea:
+                    sb = sb_list[j]
+                    if sb > sa and ea - sb <= interrupt_max_lag \
+                            and _allowed(a, sb) and _allowed(b, sb):
+                        count += 1
+                        if len(stats.interruptions) < max_events:
                             stats.interruptions.append({
                                 "type": "interruption", "start": sb / sr,
                                 "interrupter": b, "interrupted": a,
                             })
-    stats.interruption_count = len(stats.interruptions)
+                    j += 1
+    stats.interruption_count = count
 
-    # 回应延迟：A 语音结束后 B 的首个起说（间隔 0–5s，期间 B 未在说话）
+    # 回应延迟：A 语音结束后 B 的首个起说（间隔 0–5s）
     response_max_gap = int(5.0 * sr)
     for a in ids:
         for b in ids:
             if a == b:
                 continue
+            sb_list = starts_of[b]
             for _sa, ea in runs[a]:
                 if not _allowed(a, ea - 1) or not _allowed(b, ea):
                     continue
-                for sb, eb in runs[b]:
-                    if sb >= ea and sb - ea <= response_max_gap:
-                        mode = anchor_mode
-                        if mode == "mixed":
-                            mode = (anchor_per_speaker or {}).get(b, "arrival")
-                        stats.response_delays.append({
-                            "type": "response_delay", "speaker_id": b,
-                            "start": ea / sr, "end": sb / sr,
-                            "delay_ms": (sb - ea) * 1000.0 / sr,
-                            "anchor_mode": mode,
-                            "est_network_bias_ms": est_network_bias_ms(
-                                mode, rtt.get(b, 0.0), rtt.get(a, 0.0)),
-                        })
-                        break
+                j = bisect.bisect_left(sb_list, ea)
+                if j >= len(sb_list):
+                    continue
+                sb = sb_list[j]
+                if sb - ea > response_max_gap:
+                    continue
+                if len(stats.response_delays) >= max_events:
+                    break
+                mode = anchor_mode
+                if mode == "mixed":
+                    mode = (anchor_per_speaker or {}).get(b, "arrival")
+                stats.response_delays.append({
+                    "type": "response_delay", "speaker_id": b,
+                    "start": ea / sr, "end": sb / sr,
+                    "delay_ms": (sb - ea) * 1000.0 / sr,
+                    "anchor_mode": mode,
+                    "est_network_bias_ms": est_network_bias_ms(
+                        mode, rtt.get(b, 0.0), rtt.get(a, 0.0)),
+                })
     return stats
 
 
 __all__ = [
     "VadEngine", "EnergyVad", "speech_seconds", "valid_speaker",
     "is_valid_session", "InteractionStats", "interaction_stats",
-    "est_network_bias_ms",
+    "est_network_bias_ms", "MAX_EVENTS_PER_TYPE", "SileroVad",
+    "SileroUnavailable", "silero_available",
 ]
+
+
+class SileroUnavailable(RuntimeError):
+    """Silero VAD 依赖缺失（onnxruntime 未安装或模型文件不存在）。"""
+
+
+def silero_available() -> bool:
+    try:
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        return False
+    from pathlib import Path
+    return (Path(__file__).resolve().parents[3] / "models" / "silero_vad.onnx").exists()
 
 
 class SileroVad:
@@ -233,11 +317,18 @@ class SileroVad:
 
     def __init__(self, model_path: str | None = None,
                  threshold: float = 0.5, hangover_ms: int = 100):
-        import onnxruntime as ort
+        try:
+            import onnxruntime as ort
+        except ImportError as e:   # 生产推荐 silero，但不能以 traceback 形式失败
+            raise SileroUnavailable(
+                "Silero VAD 需要 onnxruntime：pip install onnxruntime（或改用 --vad energy）"
+            ) from e
         from pathlib import Path
         if model_path is None:
             model_path = str(Path(__file__).resolve().parents[3]
                              / "models" / "silero_vad.onnx")
+        if not Path(model_path).exists():
+            raise SileroUnavailable(f"Silero 模型不存在：{model_path}")
         self._sess = ort.InferenceSession(
             model_path, providers=["CPUExecutionProvider"])
         self.threshold = float(threshold)

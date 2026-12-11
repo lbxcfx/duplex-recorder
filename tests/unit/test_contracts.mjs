@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 
 import {
   CONSTANTS, A, CHUNK, SESSION, MUTE, CAPTURE, RECORDER, ALIGN, HEAL, RESAMPLE, MIX, QC,
-  targetSamples16k, refSamplesRaw, maskLength, assertConstantsConsistent,
+  targetSamples, refSamples, maskLength, assertConstantsConsistent,
 } from '../../contracts/index.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -60,9 +60,9 @@ test('§3.4.2 热备双门槛严格大于告警门槛', () => {
   assert.ok(HEAL.BLOCK_SEC > HEAL.WARN_SEC);
 });
 
-test('§3.5 重采样：截止频率必须低于 8kHz 奈奎斯特', () => {
+test('§3.5 实时链路抽取：截止频率必须低于 16k 链路的 8kHz 奈奎斯特', () => {
   assert.equal(RESAMPLE.CUTOFF_HZ, 7400);
-  assert.ok(RESAMPLE.CUTOFF_HZ < A.OUT_SAMPLE_RATE / 2);
+  assert.ok(RESAMPLE.CUTOFF_HZ < A.LIVE_SAMPLE_RATE / 2);
   assert.equal(RESAMPLE.STOPBAND_DB, 80);
 });
 
@@ -82,22 +82,26 @@ test('§4.3 串音门禁 −25dB', () => {
   assert.equal(QC.SUSPECTED_PROCESSING_CALIBRATED, false, '阈值未标定前只告警不重录');
 });
 
-test('§2.1 派生量：N、参考轨采样点数、mask 长度', () => {
+test('§2.1 派生量（v3.1）：交付 N @48k、参考轨 @16k、mask 按 16k 帧', () => {
+  assert.equal(A.OUT_SAMPLE_RATE, 48000, 'v3.1：交付 48k');
+  assert.equal(A.LIVE_SAMPLE_RATE, 16000, 'v3.1：实时链路 / 参考轨 16k');
+  assert.equal(A.LIVE_FRAME_SAMPLES, 320);
   // 45 分钟满场
-  assert.equal(targetSamples16k(2700000), 43200000);
-  assert.equal(refSamplesRaw(2700000), 129600000);
-  // mask 长度按 20ms 帧
-  assert.equal(maskLength(960), 1);
-  assert.equal(maskLength(961), 2);
-  assert.equal(maskLength(129600000), 135000);
+  assert.equal(targetSamples(2700000), 129600000);
+  assert.equal(refSamples(2700000), 43200000);
+  // mask 长度按 20ms 帧（16k → 320 采样/帧）
+  assert.equal(maskLength(320), 1);
+  assert.equal(maskLength(321), 2);
+  assert.equal(maskLength(43200000), 135000);
   // 奇数毫秒的取整
-  assert.equal(targetSamples16k(1203.4 * 1000), 19254400, '与附录 A 示例一致');
+  assert.equal(targetSamples(1203.4 * 1000), 57763200);
+  assert.equal(refSamples(1203.4 * 1000), 19254400);
 });
 
 test('§2.1 块大小算术：30s @48k/16bit = 2.88MB', () => {
   assert.equal(CHUNK.SAMPLES_RAW, 1440000);
   assert.equal(CHUNK.BYTES, 2880000);
-  assert.equal(A.OUT_BYTES_PER_HOUR, 115200000, '16k/16bit 单声道 115.2MB/小时');
+  assert.equal(A.OUT_BYTES_PER_HOUR, 345600000, 'v3.1：48k/16bit 单声道 345.6MB/小时');
 });
 
 test('跨语言一致性：JS 与 Python 读取同一份 constants.json', () => {

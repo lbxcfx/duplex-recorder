@@ -31,6 +31,8 @@ export class MeetingService {
     this._randomInt = rnd;
     /** @type {Map<string, object>} code → meeting */
     this._meetings = new Map();
+    /** @type {Map<string, string>} sessionId → code */
+    this._bySession = new Map();
     this._seq = 0;
   }
 
@@ -71,9 +73,15 @@ export class MeetingService {
       throw new HttpError(400,
         `时长须为 ${DURATION_CHOICES_MIN.join('/')} 分钟（方案 §3.1 硬上限 ${SESSION.MAX_SEC / 60} 分钟）`);
     }
-    const mine = [...this._meetings.values()].filter((m) => m.ownerUserId === input.ownerUserId);
-    if (mine.length >= PORTAL.MAX_MEETINGS_PER_USER) {
-      throw new HttpError(409, `每人最多预定 ${PORTAL.MAX_MEETINGS_PER_USER} 场会议`);
+    // 只统计**未结束**的会议：历史会议不应永久占用名额（否则老用户最终无法再预定）
+    const active = [...this._meetings.values()].filter((m) => {
+      if (m.ownerUserId !== input.ownerUserId) return false;
+      if (!this._orchestrator.has(m.sessionId)) return false;
+      const st = this._orchestrator.get(m.sessionId).state;
+      return st === 'CREATED' || st === 'RECORDING';
+    });
+    if (active.length >= PORTAL.MAX_MEETINGS_PER_USER) {
+      throw new HttpError(409, `每人最多同时保有 ${PORTAL.MAX_MEETINGS_PER_USER} 场未结束的会议`);
     }
     const code = this._allocCode();
     this._seq += 1;
@@ -103,6 +111,7 @@ export class MeetingService {
       recordTime,
     };
     this._meetings.set(code, meeting);
+    this._bySession.set(sessionId, code);
     this._onChange();
     return this.view(meeting);
   }
@@ -120,6 +129,15 @@ export class MeetingService {
     const m = this._meetings.get(code);
     if (!m) throw new HttpError(404, `会议号不存在：${code}`);
     return this.view(m);
+  }
+
+  /**
+   * @param {string} sessionId
+   * @returns {string|null} 预定人 user_id；非会议号创建的 session 返回 null
+   */
+  ownerOfSession(sessionId) {
+    const code = this._bySession.get(sessionId);
+    return code ? (this._meetings.get(code)?.ownerUserId ?? null) : null;
   }
 
   /**
@@ -188,6 +206,7 @@ export class MeetingService {
     for (const m of state.meetings) {
       if (!m?.code || this._meetings.has(m.code)) continue;
       this._meetings.set(m.code, { ...m });
+      this._bySession.set(m.sessionId, m.code);
       n += 1;
     }
     this._seq = Math.max(Number(state.seq) || 0, this._seq);

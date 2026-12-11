@@ -230,7 +230,8 @@ def test_room_seconds_uses_alignment_when_usable():
                          confidence="high", align_method="xcorr_high")
     assert usable.usable
     got = _room_seconds(48000, usable)
-    assert abs(got - (48000 + 4800) / (1 + 100e-6) / 48000) < 1e-9
+    # 与 timeline.paste_back 同一逆映射：t = (pos + b0) / (1 − drift)
+    assert abs(got - (48000 + 4800) / (1 - 100e-6) / 48000) < 1e-9
 
 
 def test_source_segments_cover_whole_timeline():

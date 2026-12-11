@@ -14,12 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from contracts import (  # noqa: E402
-    A, RECORDER, mask_length, ref_samples_raw, target_samples_16k,
+    A, RECORDER, mask_length, raw_samples, ref_samples, target_samples,
 )
 from src.pipeline.io import (  # noqa: E402
     FileSystemObjectStore, ManifestInvariantError, expand_mask, md5_hex,
     read_mask, read_pcm16, read_wav16, validate_manifest, wav_header,
-    write_mask, write_pcm16, write_wav16, load_ref_track, load_local_segments,
+    write_mask, write_pcm16, write_wav16, load_ref_track, load_local_segments, _load_ref_live,
 )
 
 SR = A["RAW_SAMPLE_RATE"]
@@ -90,11 +90,11 @@ def test_expand_mask():
 
 def make_manifest(duration_ms=600_000):
     """合法的最小双段单说话人 manifest。"""
-    n_ref = ref_samples_raw(duration_ms)
+    n_ref = ref_samples(duration_ms)
     seg1_len = SR * 100          # 100s
     seg2_len = SR * 100
     return {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "session_id": "de_test_0001",
         "topic": "tech_talk",
         "language": "de",
@@ -102,7 +102,9 @@ def make_manifest(duration_ms=600_000):
         "t0_mono_ms": 1000,
         "t_end_mono_ms": 1000 + duration_ms,
         "duration_ms": duration_ms,
-        "target_samples_16k": target_samples_16k(duration_ms),
+        "target_samples": target_samples(duration_ms),
+        "sample_rate": A["OUT_SAMPLE_RATE"],
+        "ref_sample_rate": A["LIVE_SAMPLE_RATE"],
         "anchor_mode": "arrival",
         "speakers": [{
             "speaker_id": "spk01",
@@ -122,7 +124,7 @@ def make_manifest(duration_ms=600_000):
             ],
             "ref_parts": [
                 {"part": 1, "object_key": "ref/p1", "mask_object_key": "ref/p1.mask",
-                 "sample_rate": SR, "sample_count": n_ref, "mask_length": mask_length(n_ref),
+                 "sample_rate": A["LIVE_SAMPLE_RATE"], "sample_count": n_ref, "mask_length": mask_length(n_ref),
                  "t0_offset_ms": 0, "md5": "x"},
             ],
         }],
@@ -150,9 +152,9 @@ def test_i1_over_max_session():
 
 
 def test_i2_target_samples():
-    """§2.2 不变量 2：N = round(D×16000/1000)。"""
+    """§2.2 不变量 2：N = round(D×48000/1000)（v3.1 交付 48k）。"""
     m = make_manifest()
-    m["target_samples_16k"] += 1
+    m["target_samples"] += 1
     with pytest.raises(ManifestInvariantError) as ei:
         validate_manifest(m)
     assert ei.value.invariant == "I2"
@@ -161,7 +163,7 @@ def test_i2_target_samples():
 def test_i3_ref_total_and_mask_length():
     """§2.2 不变量 3：参考轨整场等长 + mask 长度匹配。"""
     m = make_manifest()
-    m["speakers"][0]["ref_parts"][0]["sample_count"] -= 960
+    m["speakers"][0]["ref_parts"][0]["sample_count"] -= A["LIVE_FRAME_SAMPLES"]
     with pytest.raises(ManifestInvariantError) as ei:
         validate_manifest(m)
     assert ei.value.invariant == "I3"
@@ -169,6 +171,24 @@ def test_i3_ref_total_and_mask_length():
     m["speakers"][0]["ref_parts"][0]["mask_length"] += 1
     with pytest.raises(ManifestInvariantError):
         validate_manifest(m)
+
+
+def test_i3_ref_part_must_be_16k():
+    """v3.1：参考轨 part 必须声明 16k（旧 48k 参考轨不得被当成 16k 静默读取）。"""
+    m = make_manifest()
+    m["speakers"][0]["ref_parts"][0]["sample_rate"] = A["RAW_SAMPLE_RATE"]
+    with pytest.raises(ManifestInvariantError) as ei:
+        validate_manifest(m)
+    assert ei.value.invariant == "I3"
+
+
+def test_schema_version_1_rejected():
+    """v3.1：1.0 manifest（16k 交付、48k 参考轨口径）必须显式拒绝。"""
+    m = make_manifest()
+    m["schema_version"] = "1.0"
+    with pytest.raises(ManifestInvariantError) as ei:
+        validate_manifest(m)
+    assert ei.value.invariant == "schema"
 
 
 def test_i4_chunk_segment_sum():
@@ -232,10 +252,10 @@ def test_store_path_traversal_rejected(tmp_path):
 
 
 def test_load_ref_track_multi_part(tmp_path):
-    """跨 part 拼出整场参考轨；MD5 损坏必须拒绝。"""
+    """跨 part 在 16k 域拼出整场参考轨，再升到 48k；MD5 损坏必须拒绝。"""
     store = FileSystemObjectStore(tmp_path)
     duration_ms = 600_000
-    total = ref_samples_raw(duration_ms)
+    total = ref_samples(duration_ms)
     half = total // 2
     x1 = np.arange(half, dtype=np.int16)
     x2 = np.arange(total - half, dtype=np.int16)
@@ -249,12 +269,16 @@ def test_load_ref_track_multi_part(tmp_path):
         {"part": 1, "object_key": "ref/p1.pcm", "mask_object_key": "ref/p1.mask",
          "sample_count": half, "t0_offset_ms": 0, "md5": md5_hex(x1.tobytes())},
         {"part": 2, "object_key": "ref/p2.pcm", "mask_object_key": "ref/p2.mask",
-         "sample_count": total - half, "t0_offset_ms": half * 1000 // SR,
+         "sample_count": total - half, "t0_offset_ms": half * 1000 // A["LIVE_SAMPLE_RATE"],
          "md5": md5_hex(x2.tobytes())},
     ]}
+    pcm16, mask16 = _load_ref_live(sp, store, duration_ms)
+    assert len(pcm16) == total
+    assert np.array_equal(pcm16[:half], x1) and np.array_equal(pcm16[half:], x2)
     pcm, mask = load_ref_track(sp, store, duration_ms)
-    assert len(pcm) == total
-    assert np.array_equal(pcm[:half], x1) and np.array_equal(pcm[half:], x2)
+    assert len(pcm) == raw_samples(duration_ms), "升采样到 48k 原始域，整场等长"
+    assert pcm.dtype == np.int16
+    assert np.array_equal(mask, mask16), "掩码按 20ms 帧，与采样率无关"
     assert mask[0] == 0 and mask[-1] == 3
     # MD5 损坏
     sp["ref_parts"][0]["md5"] = "deadbeef"

@@ -116,6 +116,20 @@ export class ChunkAssembler {
   }
 
   /**
+   * 在录分片的检查点副本（不改变组装状态）。崩溃/刷新时内存里未满 30s 的数据会丢，
+   * 定期把它作为"部分分片"落盘，续传时当作该段的尾块上传，丢失窗口降到检查点间隔。
+   * @returns {Array<SealedChunk & {partial: true}>}
+   */
+  peekOpen() {
+    const out = [];
+    for (const [segmentId, st] of this._open) {
+      if (st.len === 0) continue;
+      out.push({ ...this._seal(segmentId, st), partial: true });
+    }
+    return out;
+  }
+
+  /**
    * 封口全部未完结分段。
    * @returns {SealedChunk[]}
    */
@@ -148,16 +162,60 @@ export class ChunkAssembler {
   }
 }
 
+/** 超过本地缓冲硬上限（方案 §3.4.1）：调用方须停止本地录制。 */
+export class BufferOverflowError extends Error {
+  /** @param {string} message @param {number} bytes */
+  constructor(message, bytes) {
+    super(message);
+    this.name = 'BufferOverflowError';
+    this.bytes = bytes;
+  }
+}
+
+/**
+ * 分片缓冲：持久化 + 占用统计 + 写入失败兜底。
+ *
+ * 稳健性设计（审查 M5/M6）：
+ *   - **占用 O(1) 计数**：只在首次使用时读一次描述符（不含 PCM），之后增量维护；
+ *     不再每次 put 都 getAll 全量 PCM。
+ *   - **枚举不读 PCM**：`pendingDescriptors()` 只返回描述符，上传时 `load()` 按需读取。
+ *   - **写入失败 ≠ 溢出**：IndexedDB 写失败（配额、隐私模式、瞬时错误）时分片暂存内存
+ *     并定时重试持久化；内存中的分片同样可被上传。只有总占用超过硬上限才触发溢出。
+ *   - **可持久性账本**：记录每个分段从首块起连续"已落盘或已上传"的末端，
+ *     供元数据快照只声明崩溃后仍可恢复的数据（`durableEnd`）。
+ */
 export class ChunkBuffer {
   /**
    * @param {Object} deps
    * @param {import('./store.js').ChunkStore} deps.store
    * @param {(reason: string, bytes: number) => void} [deps.onOverflow]
+   * @param {(err: Error, chunk: object) => void} [deps.onStoreError] 持久化失败（已转内存暂存）
+   * @param {number} [deps.retryDelayMs] 内存暂存分片的重试落盘间隔
+   * @param {(fn: Function, ms: number) => any} [deps.setTimer]
    */
-  constructor({ store, onOverflow = () => {} }) {
+  constructor({
+    store, onOverflow = () => {}, onStoreError = () => {},
+    retryDelayMs = 3000, setTimer = (fn, ms) => setTimeout(fn, ms),
+    includePartial = false,
+  }) {
+    /** 续传模式：检查点（部分分片）也作为待传分片 */
+    this._includePartial = includePartial;
+    /** @type {Set<string>} 已交付过正式（封口）分片的 key：检查点不得再覆盖 */
+    this._sealed = new Set();
     this._store = store;
     this._onOverflow = onOverflow;
+    this._onStoreError = onStoreError;
+    this._retryDelayMs = retryDelayMs;
+    this._setTimer = setTimer;
     this._overflowed = false;
+    /** @type {Map<string, number>|null} key → 字节数（含内存暂存） */
+    this._sizes = null;
+    this._total = 0;
+    /** @type {Map<string, object>} 持久化失败、暂存内存的分片 */
+    this._mem = new Map();
+    this._retryTimer = null;
+    /** @type {Map<number, Map<number, {first: number, count: number}>>} 可恢复账本 */
+    this._durable = new Map();
   }
 
   /** @returns {boolean} 是否已触发硬上限 */
@@ -165,71 +223,244 @@ export class ChunkBuffer {
     return this._overflowed;
   }
 
+  /** @returns {number} 暂存内存（未落盘）的分片数 */
+  get memoryOnlyCount() {
+    return this._mem.size;
+  }
+
+  async _ensureSizes() {
+    if (this._sizes) return;
+    const sizes = new Map();
+    try {
+      for (const d of await this._listStore()) sizes.set(d.key, d.byteLength ?? 0);
+    } catch {
+      // 存储不可读：从空账开始（写入失败会走内存暂存）
+    }
+    if (this._sizes) return;   // 并发调用已初始化
+    this._sizes = sizes;
+    this._total = 0;
+    for (const n of sizes.values()) this._total += n;
+  }
+
+  /** @returns {Promise<Array<object>>} 存储中的描述符（兼容无 list() 的旧实现） */
+  async _listStore() {
+    if (typeof this._store.list === 'function') return this._store.list();
+    const out = [];
+    for (const k of await this._store.keys()) {
+      const v = await this._store.get(k);
+      if (v) out.push({ key: k, ...describe(v) });
+    }
+    return out;
+  }
+
+  _markDurable(chunk) {
+    if (!this._durable.has(chunk.segmentId)) this._durable.set(chunk.segmentId, new Map());
+    this._durable.get(chunk.segmentId).set(chunk.chunkIndex, {
+      first: chunk.firstSampleIndex,
+      count: chunk.sampleCount ?? chunk.samples?.length ?? 0,
+    });
+  }
+
+  /**
+   * 某分段从首块（chunk 0）起连续可恢复（已落盘或已上传）的末端采样索引。
+   * @param {number} segmentId
+   * @param {number} segStart 分段起点
+   * @returns {number} 无可恢复数据时返回 segStart
+   */
+  durableEnd(segmentId, segStart) {
+    const m = this._durable.get(segmentId);
+    let cursor = segStart;
+    if (!m) return cursor;
+    for (let i = 0; m.has(i); i += 1) {
+      const c = m.get(i);
+      if (c.first !== cursor) break;
+      cursor += c.count;
+    }
+    return cursor;
+  }
+
   /**
    * 持久化一个已封口的块。
    *
    * @param {SealedChunk} chunk
-   * @returns {Promise<{stored: boolean, sizeBytes: number}>}
-   * @throws {Error} 超过硬上限时抛错（调用方须停止本地录制）
+   * @returns {Promise<{stored: boolean, sizeBytes: number}>} stored=false 表示暂存内存
+   * @throws {BufferOverflowError} 超过硬上限（块本身已保存，调用方须停止本地录制）
    */
   async put(chunk) {
-    await this._store.put(chunkKey(chunk.segmentId, chunk.chunkIndex), {
+    const key = chunkKey(chunk.segmentId, chunk.chunkIndex);
+    this._sealed.add(key);   // 同步登记：此后到达的同 key 检查点一律作废
+    await this._ensureSizes();
+    const record = {
       segmentId: chunk.segmentId,
       chunkIndex: chunk.chunkIndex,
       firstSampleIndex: chunk.firstSampleIndex,
       sampleRate: chunk.sampleRate,
       samples: chunk.samples,
       md5: chunk.md5,
-    });
-    const sizeBytes = await this._store.sizeBytes();
+    };
+    let stored = true;
+    try {
+      await this._store.put(key, record);
+      this._markDurable(record);
+      this._mem.delete(key);
+    } catch (e) {
+      stored = false;
+      this._mem.set(key, record);
+      this._onStoreError(e, record);
+      this._scheduleRetry();
+    }
+    const bytes = chunk.samples.byteLength;
+    this._total += bytes - (this._sizes.get(key) ?? 0);
+    this._sizes.set(key, bytes);
+
     const hardCap = BUFFER.IDB_HARD_CAP_MB * 1024 * 1024;
-    if (sizeBytes > hardCap && !this._overflowed) {
+    if (this._total > hardCap && !this._overflowed) {
       this._overflowed = true;
-      this._onOverflow('idb_hard_cap', sizeBytes);
-      throw new Error(
-        `本地缓冲 ${sizeBytes} 字节超过硬上限 ${hardCap}（方案 §3.4.1），停止本地录制`,
+      this._onOverflow('idb_hard_cap', this._total);
+      throw new BufferOverflowError(
+        `本地缓冲 ${this._total} 字节超过硬上限 ${hardCap}（方案 §3.4.1），停止本地录制`,
+        this._total,
       );
     }
-    return { stored: true, sizeBytes };
+    return { stored, sizeBytes: this._total };
   }
 
   /**
-   * 待上传的块（按 segmentId、chunkIndex 升序）。
+   * 写检查点（部分分片）。尽力而为：失败不进内存暂存、不触发溢出；
+   * 同 key 的正式分片一旦开始写入，检查点即作废（IndexedDB 事务按创建顺序执行，
+   * 正式分片晚于检查点发起则必然覆盖它）。
+   * @param {object} chunk peekOpen() 的元素
+   * @returns {Promise<{stored: boolean}>}
+   */
+  async putPartial(chunk) {
+    const key = chunkKey(chunk.segmentId, chunk.chunkIndex);
+    if (this._sealed.has(key)) return { stored: false };
+    await this._ensureSizes();
+    if (this._sealed.has(key)) return { stored: false };
+    const record = {
+      segmentId: chunk.segmentId,
+      chunkIndex: chunk.chunkIndex,
+      firstSampleIndex: chunk.firstSampleIndex,
+      sampleRate: chunk.sampleRate,
+      samples: chunk.samples,
+      md5: chunk.md5,
+      partial: true,
+    };
+    try {
+      await this._store.put(key, record);
+    } catch {
+      return { stored: false };
+    }
+    if (this._sealed.has(key)) return { stored: false };   // 正式分片已后发先至：以其为准
+    this._markDurable(record);
+    const bytes = chunk.samples.byteLength;
+    this._total += bytes - (this._sizes.get(key) ?? 0);
+    this._sizes.set(key, bytes);
+    return { stored: true };
+  }
+
+  _scheduleRetry() {
+    if (this._retryTimer) return;
+    this._retryTimer = this._setTimer(() => {
+      this._retryTimer = null;
+      this.flushMemory().catch(() => {});
+    }, this._retryDelayMs);
+  }
+
+  /**
+   * 把内存暂存分片重新写入存储。
+   * @returns {Promise<number>} 仍未落盘的数量
+   */
+  async flushMemory() {
+    for (const [key, record] of [...this._mem]) {
+      try {
+        await this._store.put(key, record);
+        this._mem.delete(key);
+        this._markDurable(record);
+      } catch {
+        break;   // 存储仍不可用：保留，稍后再试
+      }
+    }
+    if (this._mem.size > 0) this._scheduleRetry();
+    return this._mem.size;
+  }
+
+  /**
+   * 待上传分片的描述符（不含 PCM；内存暂存分片附带 samples），按 (segmentId, chunkIndex) 升序。
+   * @returns {Promise<Array<object>>}
+   */
+  async pendingDescriptors() {
+    /** @type {Map<string, object>} */
+    const byKey = new Map();
+    try {
+      for (const d of await this._listStore()) byKey.set(d.key, d);
+    } catch {
+      // 存储不可读：只返回内存部分
+    }
+    for (const [key, v] of this._mem) byKey.set(key, { key, ...describe(v), samples: v.samples });
+    return [...byKey.values()]
+      // 实时上传不传检查点：其 key 稍后会被正式分片（不同 md5）占用，提前上传会 409
+      .filter((d) => this._includePartial || !d.partial)
+      .sort((a, b) => (a.segmentId - b.segmentId) || (a.chunkIndex - b.chunkIndex));
+  }
+
+  /**
+   * 读取分片 PCM（上传时按需）。
+   * @param {{segmentId: number, chunkIndex: number}} d
+   * @returns {Promise<SealedChunk|null>} 已被确认删除时返回 null
+   */
+  async load(d) {
+    const key = chunkKey(d.segmentId, d.chunkIndex);
+    const v = this._mem.get(key) ?? await this._store.get(key);
+    if (!v) return null;
+    return { ...describe(v), samples: v.samples };
+  }
+
+  /**
+   * 待上传的块（含 PCM，按 segmentId、chunkIndex 升序）。
+   * 兼容接口：大积压时请用 `pendingDescriptors()` + `load()`。
    * @returns {Promise<SealedChunk[]>}
    */
   async pending() {
-    const keys = await this._store.keys();
-    /** @type {SealedChunk[]} */
     const out = [];
-    for (const k of keys) {
-      const v = await this._store.get(k);
-      if (!v) continue;
-      out.push({
-        segmentId: v.segmentId,
-        chunkIndex: v.chunkIndex,
-        firstSampleIndex: v.firstSampleIndex,
-        sampleRate: v.sampleRate,
-        samples: v.samples,
-        md5: v.md5,
-        byteLength: v.samples.byteLength,
-      });
+    for (const d of await this.pendingDescriptors()) {
+      const c = d.samples ? d : await this.load(d);
+      if (c) out.push(c);
     }
-    out.sort((a, b) => (a.segmentId - b.segmentId) || (a.chunkIndex - b.chunkIndex));
     return out;
   }
 
   /**
-   * 上传确认后删除。
+   * 上传确认后删除（已上传的数据同样计入可恢复账本）。
    * @param {number} segmentId
    * @param {number} chunkIndex
    */
   async ack(segmentId, chunkIndex) {
-    await this._store.delete(chunkKey(segmentId, chunkIndex));
+    await this._ensureSizes();
+    const key = chunkKey(segmentId, chunkIndex);
+    const memRec = this._mem.get(key);
+    if (memRec) this._markDurable(memRec);
+    else if (!this._durable.get(segmentId)?.has(chunkIndex)) {
+      // 续传场景：本进程没写过该块，从存储补记账本
+      try {
+        const v = await this._store.get(key);
+        if (v) this._markDurable(v);
+      } catch { /* 忽略 */ }
+    }
+    this._mem.delete(key);
+    try {
+      await this._store.delete(key);
+    } catch {
+      // 删除失败：块残留，下一轮会被服务端幂等确认（200 duplicate）后再删
+    }
+    this._total -= this._sizes.get(key) ?? 0;
+    this._sizes.delete(key);
   }
 
   /** @returns {Promise<number>} */
   async sizeBytes() {
-    return this._store.sizeBytes();
+    await this._ensureSizes();
+    return this._total;
   }
 
   /**
@@ -237,6 +468,20 @@ export class ChunkBuffer {
    * @returns {Promise<boolean>}
    */
   async overSoftCap() {
-    return (await this._store.sizeBytes()) > BUFFER.IDB_SOFT_CAP_MB * 1024 * 1024;
+    return (await this.sizeBytes()) > BUFFER.IDB_SOFT_CAP_MB * 1024 * 1024;
   }
+}
+
+/** @param {object} v */
+function describe(v) {
+  return {
+    segmentId: v.segmentId,
+    chunkIndex: v.chunkIndex,
+    firstSampleIndex: v.firstSampleIndex,
+    sampleRate: v.sampleRate,
+    sampleCount: v.samples?.length ?? v.sampleCount ?? 0,
+    md5: v.md5,
+    byteLength: v.samples?.byteLength ?? v.byteLength ?? 0,
+    partial: v.partial === true,
+  };
 }

@@ -40,7 +40,7 @@ F:\数据标注\duplex-recorder\
 │       ├── align/             #   M13 Δ2 互相关 + 稳健回归
 │       ├── heal/              #   M14 热备拼接 + 双门槛
 │       ├── timeline/          #   M15 时间轴贴回 + 等长钉死
-│       ├── resample/          #   M16 soxr 抗混叠重采样
+│       ├── resample/          #   M16 参考轨 16k→48k 升采样（soxr VHQ，流式）
 │       ├── mix/               #   M17 归一化混音
 │       ├── vad/               #   M18 VAD + 交互统计
 │       ├── verify/            #   M19 三层验收
@@ -96,7 +96,8 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
 | 常量 | 值 | 方案出处 |
 |---|---|---|
 | `RAW_SAMPLE_RATE` | 48000 | §5.3 |
-| `OUT_SAMPLE_RATE` / `OUT_BITS` / `OUT_CHANNELS` | 16000 / 16 / 1 | §6.2 |
+| `OUT_SAMPLE_RATE` / `OUT_BITS` / `OUT_CHANNELS` | 48000 / 16 / 1 | §6.2（v3.1：交付 48k，交付链路不重采样） |
+| `LIVE_SAMPLE_RATE` / `LIVE_FRAME_SAMPLES` | 16000 / 320 | v3.1：会中实时上下行与服务端参考轨 16k |
 | `FRAME_SAMPLES_RAW` / `FRAME_MS` | 960 / 20 | §3.3 |
 | `CHUNK_SEC` / `CHUNK_SAMPLES_RAW` | 30 / 1440000 | §3.4.1 |
 | `MAX_SESSION_SEC` | 2700 | §3.1（Q11 45min） |
@@ -123,7 +124,7 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
 
 ```jsonc
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",            // v3.1：交付 48k、参考轨 16k；流水线拒收 1.0
   "session_id": "de_20261209_180000_0001",
   "topic": "tech_talk",
   "topic_prompt": "…",
@@ -135,7 +136,9 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
   "t0_mono_ms": 1000000,
   "t_end_mono_ms": 3700000,
   "duration_ms": 2700000,              // D
-  "target_samples_16k": 43200000,      // N = round(D × 16000 / 1000)
+  "target_samples": 129600000,         // N = round(D × 48000 / 1000)（v3.1 交付 48k）
+  "sample_rate": 48000,                // 交付 / 本地分片采样率
+  "ref_sample_rate": 16000,            // 参考轨（实时链路）采样率
   "anchor_mode": "arrival",            // arrival | abs_capture_time | mixed
 
   // ── 在线人数下限（方案 §3.4.3 ⑥；按进离房时间线精确计算，与 tick 频率无关） ──
@@ -187,7 +190,7 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
       "part": 1,
       "object_key": "ref/de_20261209_180000_0001/spk01_p1.pcm",
       "mask_object_key": "ref/de_20261209_180000_0001/spk01_p1.mask",
-      "sample_rate": 48000, "sample_count": 129600000,
+      "sample_rate": 16000, "sample_count": 43200000,   // v3.1：参考轨按实时链路 16k 原样保存
       "t0_offset_ms": 0,                   // 该 part 首采样相对 T0 的偏移
       "md5": "…"
     }]
@@ -204,15 +207,15 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
 
 **不变量**（`manifest` 模块负责断言，违反即拒绝产出）：
 1. `duration_ms == t_end_mono_ms − t0_mono_ms`，且 `0 < duration_ms ≤ MAX_SESSION_SEC × 1000`
-2. `target_samples_16k == round(duration_ms × 16000 / 1000)`
-3. 每名说话人 `ref_parts` 的 `sample_count` 之和 == `round(duration_ms × 48000 / 1000)`（参考轨整场等长）
+2. `target_samples == round(duration_ms × 48000 / 1000)`
+3. 每名说话人 `ref_parts` 的 `sample_count` 之和 == `round(duration_ms × 16000 / 1000)`（参考轨整场等长），且每个 part `sample_rate == 16000`
 4. 每名说话人 `local_chunks` 的 `sample_count` 之和 == 各 `recording_segments` 的 `(audio_sample_index_end − audio_sample_index_start)` 之和
 5. `local_chunks` 按 `(segment_id, chunk_index)` 连续无空洞、无重叠
 6. `recording_segments` 之间互不重叠（闭麦区间不录）
 
 ### 2.3 `loss_mask` 格式
 
-- 二进制 `uint8` 数组，**每 20ms 帧（960 采样 @48k）一字节**；长度 = `ceil(sample_count / 960)`
+- 二进制 `uint8` 数组，**每 20ms 帧（参考轨 320 采样 @16k）一字节**；长度 = `ceil(sample_count / 320)`。帧号与采样率无关：48k 索引 / 960 = 16k 索引 / 320
 - 取值：`0` 正常 / `1` 网络丢包补零 / `2` PLC 合成 / `3` 录制器空窗（主备切换、重启）
 - 语义（方案 §3.3.2）：
 
@@ -302,7 +305,7 @@ interface MonotonicClock { nowMs(): number }   // 唯一时间源，禁止用 Da
 **规则**（方案 §3.1）：
 - `T_end` 冻结后不可变；用预写日志（先落 CLOSING 再收尾）
 - CLOSING 触发：手动 / 全员离开（**排除 `kind != standard` 的录制 Bot**）+ 10s 宽限 / 达 `MAX_SESSION_SEC`
-- `T0`、`T_end` 均取自 `MonotonicClock`，`D = T_end − T0`，`N = round(D × 16000 / 1000)`
+- `T0`、`T_end` 均取自 `MonotonicClock`，`D = T_end − T0`，`N = round(D × 48000 / 1000)`
 
 ### M2 `recorder/` — 参考轨录制器
 
@@ -575,13 +578,12 @@ def pin_length(x: np.ndarray, n: int) -> np.ndarray     # 超出截断、不足�
 ```
 **规则**：闭麦/未进房/离场补**数字静音（全 0）**；超出 `T_end` 截断；最终采样点数严格 == `N`。
 
-### M16 `resample/` — 抗混叠单次重采样
+### M16 `resample/` — 参考轨 16k → 48k 升采样（v3.1）
 
 ```python
-def resample_to_16k(x: np.ndarray, f_nominal: int, drift_ppm: float,
-                    compensate: bool) -> tuple[np.ndarray, bool]
+def upsample_live_to_raw(x16: np.ndarray, n_out: int) -> np.ndarray   # int16 @48k，长度钉死 n_out
 ```
-**规则**（方案 §3.5）：`soxr` VHQ，线性相位低通截止 `RESAMPLE_CUTOFF_HZ`（< 8kHz）、阻带 ≥ 80dB；`f_effective = f_nominal × (1 + drift)`；**取消 20ppm 死区**；高/中置信一律补偿，低置信与无对齐轨不补偿并标 `drift_compensated: false`。
+**规则**（方案 v3.1）：交付轨与采集同为 48k，**交付链路不再重采样**，漂移在 M15 贴回时补偿。参考轨来自会中实时上行（客户端 95 抽头 FIR 抽取到 16k），流水线读入后用 `soxr` VHQ **流式**升到 48k（峰值内存与块长有关、与会话时长无关；输出已补偿滤波器时延，与理想内插 0 lag）。升采样不增加信息：热备补洞区间只含 < 8kHz 内容，标注以 `source=ref` 标明。客户端抽取 FIR 的群时延（47 采样 @48k ≈ 1ms）对所有说话人相同，由 Δ2 对齐吸收，不影响人与人之间的相对对齐。
 
 ### M17 `mix/` — 归一化混音
 
@@ -622,7 +624,7 @@ def sanitize(s: str) -> str
 
 ### M21 `cli.py` — 流水线编排
 
-严格单向：① 质检 → ② Δ2 对齐 → ③ 热备拼接 → ④ 贴回 → ⑤ 重采样 → ⑥ 钉死 → 第一层 → 第二层 → VAD → 第三层 → ⑦ 混音 → ⑧ 命名/交付。任一硬门禁失败即终止，不产出交付物。
+严格单向：① 质检 → ② Δ2 对齐（参考轨升到 48k）→ ③ 热备拼接 → ④ 贴回（含漂移补偿）→ ⑥ 钉死到 N@48k → ⑦ 混音 → 第一层 → 第二层 → 第三层 → ⑧ 命名/交付（v3.1：无 ⑤ 重采样；不跑 VAD）。任一硬门禁失败即终止，不产出交付物。
 
 ---
 

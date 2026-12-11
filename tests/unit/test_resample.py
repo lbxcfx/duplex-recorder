@@ -1,9 +1,10 @@
-"""M16 resample 单测（§6.2 DSP 正确性）。
+"""M16 resample 单测（方案 v3.1：参考轨 16k → 48k 升采样）。
 
-- 扫频/高频正弦验证 8kHz 以上无混叠（阻带 ≥ 80dB）；
-- 已知时长正弦验证长度与频率正确；
-- drift 补偿：f_effective 语义 + 无死区；
-- 低置信不补偿并标 drift_compensated=false。
+- 长度钉死、主频不变、通带幅度无损；
+- 时延已补偿：升采样结果与理想内插逐采样对齐（0 lag）；
+- 镜像抑制：8kHz 以上无镜像（16k 链路奈奎斯特之上 ≥ 70dB 压制）；
+- 流式分块与一次处理一致；
+- int16 饱和工具。
 """
 from __future__ import annotations
 
@@ -11,21 +12,21 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from contracts import A, RESAMPLE  # noqa: E402
-from src.pipeline.resample import resample_to_16k, to_int16  # noqa: E402
+from contracts import A  # noqa: E402
+import src.pipeline.resample as rs  # noqa: E402
+from src.pipeline.resample import to_int16, upsample_live_to_raw  # noqa: E402
 
-SR = A["RAW_SAMPLE_RATE"]
-OUT = A["OUT_SAMPLE_RATE"]
+LIVE = A["LIVE_SAMPLE_RATE"]
+RAW = A["RAW_SAMPLE_RATE"]
 
 
-def tone(freq, seconds, sr=SR, amp=0.5):
+def tone(freq, seconds, sr, amp=0.5):
     t = np.arange(int(seconds * sr)) / sr
-    return (np.sin(2 * np.pi * freq * t) * amp * 32767).astype(np.int16)
+    return np.round(np.sin(2 * np.pi * freq * t) * amp * 32767).astype(np.int16)
 
 
 def band_db(x, sr, lo, hi):
@@ -34,66 +35,62 @@ def band_db(x, sr, lo, hi):
     return 10 * np.log10(max(X[(f >= lo) & (f < hi)].sum(), 1e-30))
 
 
-def test_length_and_frequency():
-    """3s 440Hz 正弦 → 16k 后长度 ≈ 48000、主频 440Hz。"""
-    x = tone(440, 3.0)
-    y, comp = resample_to_16k(x, SR, 0.0, compensate=False)
-    assert abs(len(y) - 3 * OUT) <= 8
-    assert comp is False
-    f = np.fft.rfftfreq(len(y), 1 / OUT)
-    peak = f[np.argmax(np.abs(np.fft.rfft(y)))]
-    assert abs(peak - 440) < 2
+def test_length_pinned_and_frequency():
+    x = tone(440, 3.0, LIVE)
+    y = upsample_live_to_raw(x, 3 * RAW)
+    assert y.dtype == np.int16 and len(y) == 3 * RAW
+    f = np.fft.rfftfreq(len(y), 1 / RAW)
+    assert abs(f[np.argmax(np.abs(np.fft.rfft(y)))] - 440) < 1
+    # 不足补零、超出截断
+    assert len(upsample_live_to_raw(x, 10 * RAW)) == 10 * RAW
+    assert not upsample_live_to_raw(x, 10 * RAW)[4 * RAW:].any()
+    assert len(upsample_live_to_raw(x, 100)) == 100
 
 
-def test_no_aliasing_above_nyquist():
-    """P8：10kHz 正弦（> 8k 奈奎斯特）必须被压制 ≥ 80dB，不得折叠成 6kHz。"""
-    x = tone(10_000, 2.0)
-    y, _ = resample_to_16k(x, SR, 0.0, compensate=False)
-    in_db = band_db(x.astype(np.float64) / 32768, SR, 9900, 10100)
-    alias_db = band_db(y, OUT, 5900, 6100)  # 10k 折叠位置 = 16k−10k = 6k
-    assert in_db - alias_db >= RESAMPLE["STOPBAND_DB"] - 10  # 窗泄漏容差
+def test_zero_lag_against_ideal_interpolation():
+    """滤波器时延已补偿：与同频 48k 理想正弦逐采样对齐，残差 ≤ −60dB。"""
+    x = tone(1000, 2.0, LIVE)
+    y = upsample_live_to_raw(x, 2 * RAW).astype(np.float64)
+    ideal = tone(1000, 2.0, RAW).astype(np.float64)
+    core = slice(RAW // 4, -RAW // 4)
+    err = y[core] - ideal[core]
+    snr = 10 * np.log10(np.sum(ideal[core] ** 2) / max(np.sum(err ** 2), 1e-30))
+    assert snr > 60, f"对齐残差 SNR {snr:.1f}dB"
 
 
 def test_passband_preserved():
-    """1kHz 通带信号幅度基本无损（< 0.5dB）。"""
-    x = tone(1000, 2.0)
-    y, _ = resample_to_16k(x, SR, 0.0, compensate=False)
-    core = y[OUT // 2:-OUT // 2]
-    assert abs(np.max(np.abs(core)) - 0.5) < 0.03
+    x = tone(3000, 2.0, LIVE)
+    y = upsample_live_to_raw(x, 2 * RAW)
+    core = y[RAW // 2:-RAW // 2].astype(np.float64) / 32768
+    assert abs(np.max(np.abs(core)) - 0.5) < 0.01
 
 
-def test_cutoff_7400():
-    """7.4kHz 截止：7kHz 保留、8kHz 压制。"""
-    x7 = tone(7000, 1.0)
-    x8 = tone(8000, 1.0)
-    y7, _ = resample_to_16k(x7, SR, 0.0, False)
-    y8, _ = resample_to_16k(x8, SR, 0.0, False)
-    p7 = np.max(np.abs(y7[OUT // 4:-OUT // 4]))
-    p8 = np.max(np.abs(y8[OUT // 4:-OUT // 4]))
-    assert p7 > 0.25          # 过渡带边缘（−6dB 截止附近）允许滚降
-    assert p8 < 0.02          # 阻带
-    assert p7 > 10 * p8       # 通阻带区分度明确
+def test_no_imaging_above_8k():
+    """5kHz 正弦升采样后，16k−5k=11kHz 处的镜像须被压制。"""
+    x = tone(5000, 2.0, LIVE)
+    y = upsample_live_to_raw(x, 2 * RAW)
+    sig = band_db(y, RAW, 4900, 5100)
+    img = band_db(y, RAW, 10900, 11100)
+    assert sig - img >= 70
 
 
-def test_drift_compensation_length():
-    """f_effective = 48000×(1+100ppm)：同一段样本代表的时间变短 → 输出略短。"""
-    x = tone(440, 10.0)
-    y_comp, c1 = resample_to_16k(x, SR, 100.0, compensate=True)
-    y_raw, c2 = resample_to_16k(x, SR, 100.0, compensate=False)
-    assert c1 is True and c2 is False
-    # 10s × 100ppm = 1ms = 16 采样差
-    assert 10 <= len(y_raw) - len(y_comp) <= 22
+def test_streaming_blocks_match_single_pass(monkeypatch):
+    x = tone(700, 1.0, LIVE)
+    whole = upsample_live_to_raw(x, RAW)
+    monkeypatch.setattr(rs, "_STREAM_BLOCK", 1000)
+    blocked = upsample_live_to_raw(x, RAW)
+    assert np.max(np.abs(whole.astype(np.int32) - blocked.astype(np.int32))) <= 1
 
 
-def test_no_deadzone_small_drift():
-    """§3.5：取消 20ppm 死区——5ppm 也必须补偿。"""
-    x = tone(440, 1.0)
-    _, comp = resample_to_16k(x, SR, 5.0, compensate=True)
-    assert comp is True
+def test_empty_input():
+    y = upsample_live_to_raw(np.zeros(0, np.int16), 480)
+    assert len(y) == 480 and not y.any()
 
 
 def test_to_int16_saturation():
     x = np.array([-2.0, -1.0, 0.0, 0.5, 1.0, 2.0], dtype=np.float32)
     y = to_int16(x)
     assert y.dtype == np.int16
-    assert y[0] == -32767 and y[-1] == 32767 and y[2] == 0
+    # 与输入侧 /32768 对称：-1.0 → -32768；+1.0 饱和到 32767
+    assert y[0] == -32768 and y[1] == -32768 and y[-1] == 32767 and y[2] == 0
+    assert y[3] == 16384

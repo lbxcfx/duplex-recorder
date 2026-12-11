@@ -24,16 +24,22 @@ import { ChunkUploadService } from '../../src/server/upload/chunks.js';
 import { FileSystemObjectStore, md5Hex } from '../../src/server/upload/store.js';
 import { RecorderRegistry } from '../../src/server/recorder/recorder.js';
 import { fft, nextPow2 } from '../../src/client/ui/selfcheck.js';
+import { Decimator3 } from '../../src/client/capture/decimate.js';
 import {
-  A, CHUNK, SESSION, HEAL, refSamplesRaw,
+  A, CHUNK, SESSION, HEAL, refSamples, targetSamples,
 } from '../../contracts/index.js';
 
-const SR = A.RAW_SAMPLE_RATE;
-const FRAME = A.FRAME_SAMPLES_RAW;
+const SR = A.RAW_SAMPLE_RATE;          // 采集 / 本地分片 / 交付 48k
+const LSR = A.LIVE_SAMPLE_RATE;        // v3.1 实时链路 / 参考轨 16k
+const FRAME = A.LIVE_FRAME_SAMPLES;
 const PROJECT_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const DURATION_SEC = 360;                       // ≥ SESSION.MIN_SEC(300)
 const DURATION_MS = DURATION_SEC * 1000;
-const TOTAL = refSamplesRaw(DURATION_MS);       // 17,280,000
+const TOTAL = targetSamples(DURATION_MS);    // 17,280,000 @48k
+const TOTAL_REF = refSamples(DURATION_MS);   // 5,760,000 @16k
+
+/** 与浏览器端相同的 48k → 16k 抽取（实时上行内容）。 */
+const toLive = (content48) => new Decimator3().process(content48);
 
 // ───────────────────────── 合成信号 ─────────────────────────
 
@@ -41,7 +47,9 @@ const TOTAL = refSamplesRaw(DURATION_MS);       // 17,280,000
 function lcg(seed) {
   let s = seed >>> 0;
   return () => {
-    s = (s * 1103515245 + 12345) % 2147483648;
+    // 必须用 32 位整数乘法：浮点 s*1103515245 超出 2^53 精度会丢低位，
+    // LCG 退化为短周期 → 不同 seed 的"独立"噪声变成同一序列的平移（串音 ≈ 0dB）。
+    s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
     return s / 2147483648 - 0.5;
   };
 }
@@ -186,10 +194,10 @@ function connect(wsUrl, query) {
  * 服务端按 rtpDelta 定位，锚点由首帧到达时刻决定，偏移不影响落点。
  */
 async function streamRef(c, rec, content, spanSec, clock, t0, baseRtp = 0) {
-  const a = spanSec[0] * SR;
-  const b = spanSec[1] * SR;
+  const a = spanSec[0] * LSR;
+  const b = spanSec[1] * LSR;
   for (let pos = a; pos < b; pos += FRAME) {
-    clock.set(t0 + (pos * 1000) / SR);
+    clock.set(t0 + (pos * 1000) / LSR);
     const before = rec.framesWritten;
     c.send({
       t: 'audio', seq: pos / FRAME, rtp_ts: (baseRtp + pos) >>> 0,
@@ -205,9 +213,9 @@ async function streamRef(c, rec, content, spanSec, clock, t0, baseRtp = 0) {
  * 一人再倒回送另一人）。同一时刻的帧按说话人顺序发送。
  */
 async function streamInterleaved(clock, t0, streams) {
-  // streams: [{ c, rec, content, spans, baseRtp }]
+  // streams: [{ c, rec, content(16k), spans, baseRtp }]
   const cursors = streams.map((s) => ({
-    ...s, idx: 0, pos: s.spans[0][0] * SR,
+    ...s, idx: 0, pos: s.spans[0][0] * LSR,
   }));
   for (;;) {
     let next = null;
@@ -216,7 +224,7 @@ async function streamInterleaved(clock, t0, streams) {
       if (next === null || cur.pos < next.pos) next = cur;
     }
     if (next === null) return;
-    clock.set(t0 + (next.pos * 1000) / SR);
+    clock.set(t0 + (next.pos * 1000) / LSR);
     const before = next.rec.framesWritten;
     next.c.send({
       t: 'audio', seq: next.pos / FRAME, rtp_ts: (next.baseRtp + next.pos) >>> 0,
@@ -227,9 +235,9 @@ async function streamInterleaved(clock, t0, streams) {
     ));
     await until(() => next.rec.framesWritten === before + 1);
     next.pos += FRAME;
-    if (next.pos >= next.spans[next.idx][1] * SR) {
+    if (next.pos >= next.spans[next.idx][1] * LSR) {
       next.idx += 1;
-      next.pos = next.idx < next.spans.length ? next.spans[next.idx][0] * SR : Infinity;
+      next.pos = next.idx < next.spans.length ? next.spans[next.idx][0] * LSR : Infinity;
     }
   }
 }
@@ -302,8 +310,8 @@ test('全链路：双说话人 360s 会话 → manifest → Python 流水线 →
     const recA = recorders.ensure(sessionId, 'spk01', t0);
     const recB = recorders.ensure(sessionId, 'spk02', t0);
     await streamInterleaved(clock, t0, [
-      { c: ca, rec: recA, content: contentA, spans: spansA, baseRtp: 0 },
-      { c: cb, rec: recB, content: contentB, spans: spansB, baseRtp: 1_000_000 },
+      { c: ca, rec: recA, content: toLive(contentA), spans: spansA, baseRtp: 0 },
+      { c: cb, rec: recB, content: toLive(contentB), spans: spansB, baseRtp: 1_000_000 },
     ]);
 
     // 本地分片只经 HTTP PUT 送达（带已知 offset/drift）
@@ -347,8 +355,8 @@ test('全链路：双说话人 360s 会话 → manifest → Python 流水线 →
     for (const sp of manifest.speakers) {
       assert.ok(sp.ref_parts.length >= 1, '参考轨须已落盘');
       assert.equal(
-        sp.ref_parts.reduce((n, p) => n + p.sample_count, 0), TOTAL,
-        '参考轨整场等长（I3）',
+        sp.ref_parts.reduce((n, p) => n + p.sample_count, 0), TOTAL_REF,
+        '参考轨整场等长（I3，16k）',
       );
     }
 
@@ -359,28 +367,32 @@ test('全链路：双说话人 360s 会话 → manifest → Python 流水线 →
     assert.equal(summary.ok, true);
 
     // ── 交付物断言 ──
-    const mapping = JSON.parse(await readFile(join(outDir, 'path_mapping.json'), 'utf8'));
+    const mapping = JSON.parse(await readFile(join(outDir, 'path_mapping', `${sessionId}.json`), 'utf8'));
     const tracks = mapping.filter((f) => f.file_type === 'track');
     assert.equal(tracks.length, 2);
     const mix = mapping.find((f) => f.file_type === 'mix');
     assert.ok(mix);
     // 等长：字节数 = 44 + 2N（第一层已在流水线内断言，此处独立复核）
-    const nTarget = manifest.target_samples_16k;
+    const nTarget = manifest.target_samples;
+    assert.equal(nTarget, TOTAL, '交付 N = round(D×48000/1000)');
+    assert.equal(manifest.schema_version, '2.0');
+    assert.equal(manifest.ref_sample_rate, LSR);
     for (const f of [...tracks, mix]) {
       const buf = await readFile(join(outDir, f.relative_path));
       assert.equal(buf.length, 44 + nTarget * 2, `${f.relative_path} 等长`);
-      assert.equal(buf.readUInt32LE(24), A.OUT_SAMPLE_RATE, 'WAV 头采样率 16k');
+      assert.equal(buf.readUInt32LE(24), 48000, 'WAV 头采样率 48k（v3.1 交付）');
       assert.equal(md5Hex(buf), f.md5, `${f.relative_path} MD5 与映射一致`);
     }
     const ann = mapping.find((f) => f.file_type === 'annotation');
     const annotation = JSON.parse(await readFile(join(outDir, ann.relative_path), 'utf8'));
     assert.equal(annotation.qa.equal_length, true);
     assert.ok(annotation.qa.alignment_delta2_p95_ms < 10, '第二层 P95 < 10ms');
-    assert.equal(annotation.qa.valid_speaker_count, 2, '两名说话人净语音均 ≥ 60s');
+    assert.equal(annotation.qa.speaker_count, 2);
+    assert.equal('valid_speaker_count' in annotation.qa, false, '流水线不跑 VAD，不产出有效人数');
     assert.ok(annotation.qa.crosstalk_db < -25, '串音门禁');
     assert.equal(annotation.qa.mix_clipping_samples, 0);
     for (const sp of annotation.speakers) {
-      assert.ok(sp.speech_duration_sec >= 60);
+      assert.equal('speech_duration_sec' in sp, false, '净语音时长留待离线 VAD 统计');
       assert.ok(sp.alignment, '对齐结果可用');
       assert.ok(['high', 'medium'].includes(sp.alignment.confidence));
       assert.equal(sp.alignment.drift_compensated, true);
@@ -395,11 +407,11 @@ test('全链路：双说话人 360s 会话 → manifest → Python 流水线 →
     assert.ok(Math.abs(alA.drift_ppm - 10) < 2, `spk01 drift≈10ppm，实际 ${alA.drift_ppm}`);
     assert.ok(Math.abs(alB.drift_ppm - (-8)) < 2, `spk02 drift≈-8ppm，实际 ${alB.drift_ppm}`);
 
-    // ── QA 回传 → M5 报表（全链路闭环） ──
+    // ── QA 回传 → M5 报表（全链路闭环）：净语音时长由离线 VAD 另行统计后回传 ──
     const qa = {
       speakers: Object.fromEntries(annotation.speakers.map((s) => [
         s.speaker_id,
-        { speech_duration_sec: s.speech_duration_sec, is_valid_speaker: s.is_valid_speaker },
+        { speech_duration_sec: 120, is_valid_speaker: true },
       ])),
     };
     assert.equal((await putJson(url, `/api/session/${sessionId}/qa`, qa)).status, 200);
@@ -440,7 +452,7 @@ test('全链路：UPLOADING 24h 超时 → 截断 manifest → 热备兜底交�
     const t0 = (await start.json()).t0_mono_ms;
 
     const recA = recorders.ensure(sessionId, 'spk01', t0);
-    await streamRef(ca, recA, contentA, [0, 360], clock, t0);
+    await streamRef(ca, recA, toLive(contentA), [0, 360], clock, t0);
 
     // 只上传前 330s（11 块）；末 30s 缺失（< HEAL.UNHEALABLE_BLOCK_SEC=60s，可兜底）
     const receivedSec = 330;
@@ -489,7 +501,6 @@ test('全链路：UPLOADING 24h 超时 → 截断 manifest → 热备兜底交�
     assert.ok(Math.abs(s0.healed_by_ref_sec - 30) < 1, `热备补 30s，实际 ${s0.healed_by_ref_sec}`);
     assert.ok(s0.healed_by_ref_ratio < HEAL.WARN_RATIO);
     assert.equal(ann.qa.equal_length, true);
-    assert.ok(s0.speech_duration_sec >= 60);
 
     ca.ws.close();
     cb.ws.close();

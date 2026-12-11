@@ -331,9 +331,11 @@ input[type=range].vol { flex: 1; width: auto; margin: 0; padding: 0; accent-colo
 .member-mic {
   position: absolute; right: -2px; bottom: -2px; width: 30px; height: 30px;
   border-radius: 50%; background: #2a2f38; border: 1px solid rgba(255, 255, 255, .18);
-  display: flex; align-items: center; justify-content: center; font-size: 14px;
+  display: flex; align-items: center; justify-content: center; color: #e8eaed;
+  padding: 5px; --mic-gap: #2a2f38;
 }
-.member-mic.muted { background: var(--red); color: #fff; border-color: var(--red); }
+.member-mic.muted { border-color: rgba(255, 90, 82, .55); }
+.member-avatar { transition: box-shadow .15s ease; }
 .member-name {
   font-size: 15px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   color: #e8eaed;
@@ -370,25 +372,74 @@ input[type=range].vol { flex: 1; width: auto; margin: 0; padding: 0; accent-colo
   fill: none; stroke: currentColor; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round;
 }
-/* 静音/非静音两套图标互斥显示，JS 不必拼字符串 */
-.ico-mic-off { display: none; }
-.tool-btn.muted .ico-mic { display: none; }
-.tool-btn.muted .ico-mic-off { display: block; }
-.tool-btn.muted .tool-icon { color: #ff6b66; }
 .tool-btn em { font-style: normal; }
 
-/* 会中"正在说话"指示：只换颜色，不缩放、不加光晕——几何尺寸恒定，
-   否则点一亮就"涨一下"，看着像在上下晃动 */
-.speech-dot {
-  position: absolute; top: -3px; right: -5px;
-  width: 8px; height: 8px; border-radius: 50%;
-  background: #5b6470; pointer-events: none;
-  box-shadow: 0 0 0 2px rgba(10, 12, 16, .6);
-  transition: background-color .15s ease;
+/* ─── 麦克风图标（仿腾讯会议）：竖直话筒；开麦时胶囊内绿色随电平涨落，闭麦红色+斜杠 ───
+   电平由 JS 写入 CSS 变量 --mic-level（0–1，可继承），这里只做呈现。 */
+.mic-svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.mic-svg .mic-body, .mic-svg .mic-stand {
+  fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
 }
-.speech-dot.on { background: var(--green); }
-/* 静音时指示恒暗：闭麦不录，也就不该显示"在说话" */
-.tool-btn.muted .speech-dot { background: #3f4650; }
+.mic-svg .mic-fill {
+  fill: var(--green);
+  transform-box: fill-box; transform-origin: 50% 100%;
+  transform: scaleY(var(--mic-level, 0));
+  transition: transform 70ms linear;
+}
+.mic-svg .mic-slash, .mic-svg .mic-slash-gap { display: none; fill: none; stroke-linecap: round; }
+/* 闭麦：红色话筒 + 斜杠；斜杠下垫一道底色，视觉上"切断"话筒 */
+.muted .mic-svg { color: #ff5a52; }
+.muted .mic-svg .mic-fill { display: none; }
+.muted .mic-svg .mic-slash { display: block; stroke: currentColor; stroke-width: 1.9; }
+.muted .mic-svg .mic-slash-gap { display: block; stroke: var(--mic-gap, #121419); stroke-width: 4.4; }
+.tool-btn.muted .tool-icon.mic-icon { color: #ff5a52; }
+.tool-btn.muted #mute-label { color: #ff8a84; }
+.tool-icon.mic-icon { width: 28px; height: 28px; }
+
+/* ─── 话筒按钮 + ^ 设备菜单（仿腾讯会议） ─── */
+.mic-group { position: relative; display: flex; align-items: stretch; }
+.mic-group #btn-mute { padding-right: 10px; min-width: 64px; }
+.tool-caret {
+  background: none; border: none; color: #9aa0a6; cursor: pointer;
+  width: 22px; margin-left: -6px; border-radius: 8px; padding: 0;
+  display: flex; align-items: flex-start; justify-content: center; padding-top: 10px;
+}
+.tool-caret svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.tool-caret:hover, .tool-caret[aria-expanded="true"] { background: rgba(255, 255, 255, .09); color: #e8eaed; }
+
+.pop-menu {
+  position: absolute; bottom: calc(100% + 10px); z-index: 80;
+  min-width: 260px; max-width: min(360px, 92vw);
+  background: #262b34; color: #e8eaed; border: 1px solid rgba(255, 255, 255, .12);
+  border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); padding: 8px;
+}
+.pop-left { left: 0; }
+.pop-right { right: 0; }
+.pop-title { font-size: 12px; color: #9aa0a6; padding: 4px 10px 6px; }
+.pop-list { list-style: none; margin: 0; padding: 0; max-height: 40vh; overflow: auto; }
+.pop-item {
+  width: 100%; text-align: left; background: none; border: none; color: inherit; cursor: pointer;
+  font-size: 13px; padding: 9px 10px 9px 30px; border-radius: 8px; position: relative;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block;
+}
+.pop-item:hover { background: rgba(255, 255, 255, .08); }
+.pop-item.current { color: #6fa8ff; }
+.pop-item.current::before {
+  content: ""; position: absolute; left: 11px; top: 50%; width: 9px; height: 5px;
+  border-left: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: translateY(-70%) rotate(-45deg);
+}
+.pop-empty { font-size: 13px; color: #9aa0a6; padding: 9px 10px; }
+.pop-note { font-size: 12px; color: #9aa0a6; margin: 6px 10px 2px; line-height: 1.5; }
+#more-menu .pop-item { padding-left: 12px; }
+
+/* "更多"只在移动端出现（收纳 邀请 / 设备） */
+.more-group { position: relative; display: none; }
+
+/* 房间状态只在异常时显示（"进行中"与左侧"采集中"重复） */
+.room-state[data-state="RECORDING"] { display: none; }
+
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
@@ -421,7 +472,7 @@ input[type=range].vol { flex: 1; width: auto; margin: 0; padding: 0; accent-colo
   display: flex; align-items: center; justify-content: center; flex-shrink: 0;
 }
 .member-row-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.member-row-mic { font-size: 14px; }
+.member-row-mic { width: 20px; height: 20px; flex-shrink: 0; color: #c9cdd3; --mic-gap: #1e222a; }
 
 /* ─────────── 结算 / 结果 ─────────── */
 .center-view { display: flex; align-items: center; justify-content: center; padding: 24px; }
@@ -518,7 +569,7 @@ progress { width: 100%; height: 10px; accent-color: var(--blue); }
   .member-grid.single .member-tile { width: 230px; height: 200px; }
   .member-avatar { width: 64px; height: 64px; font-size: 26px; }
   .member-grid.single .member-avatar { width: 92px; height: 92px; font-size: 38px; }
-  .member-mic { width: 24px; height: 24px; font-size: 12px; }
+  .member-mic { width: 24px; height: 24px; padding: 4px; }
   .member-name { font-size: 13px; }
   .member-grid.single .member-name { font-size: 15px; }
   .room-toolbar {
@@ -527,10 +578,41 @@ progress { width: 100%; height: 10px; accent-color: var(--blue); }
   }
   .tool-btn { padding: 6px 6px; font-size: 11px; flex: 1; min-width: 0; }
   .tool-icon { width: 22px; height: 22px; }
+  .tool-icon.mic-icon { width: 24px; height: 24px; }
+  .tool-btn span:last-of-type { white-space: nowrap; }
   .toolbar-spacer { display: none; }
   .btn-end { padding: 6px 8px; font-size: 11px; flex: 1.2; min-width: 0; margin-left: 6px; }
   .btn-end .tool-icon { width: 20px; height: 20px; }
   .side-panel { top: 0; bottom: 0; width: 100%; }
+  /* 顶栏：会议号收进"邀请"，只留状态 + 计时 */
+  .room-code { display: none; }
+  /* 工具栏：邀请 / 设备收进"更多" */
+  #btn-invite, #btn-devices { display: none; }
+  .more-group { display: flex; flex: 1; min-width: 0; }
+  .more-group .tool-btn { flex: 1; }
+  .mic-group { flex: 1.15; min-width: 0; }
+  .mic-group #btn-mute { flex: 1; min-width: 0; padding-right: 2px; }
+  .tool-caret { width: 18px; margin-left: -2px; padding-top: 8px; }
+  .pop-menu { position: fixed; left: 8px; right: 8px; bottom: calc(70px + env(safe-area-inset-bottom, 0)); max-width: none; min-width: 0; }
+
+  /* 成员宫格按人数放大，铺满屏幕（不再小卡片悬在中间） */
+  .member-grid[data-count] { display: grid; gap: 12px; padding: 14px 12px; align-content: center; }
+  .member-grid[data-count] .member-tile { width: 100%; }
+  .member-grid[data-count="one"] { grid-template-columns: 1fr; }
+  .member-grid[data-count="one"] .member-tile { height: min(56vh, 420px); }
+  .member-grid[data-count="two"] { grid-template-columns: 1fr; }
+  .member-grid[data-count="two"] .member-tile { height: min(34vh, 300px); }
+  .member-grid[data-count="few"] { grid-template-columns: 1fr 1fr; }
+  .member-grid[data-count="few"] .member-tile { height: min(30vh, 240px); }
+  .member-grid[data-count="many"] { grid-template-columns: 1fr 1fr; align-content: start; }
+  .member-grid[data-count="many"] .member-tile { height: 150px; }
+  .member-grid[data-count="one"] .member-avatar,
+  .member-grid[data-count="two"] .member-avatar { width: 104px; height: 104px; font-size: 42px; }
+  .member-grid[data-count="few"] .member-avatar { width: 80px; height: 80px; font-size: 32px; }
+  .member-grid[data-count="one"] .member-mic,
+  .member-grid[data-count="two"] .member-mic { width: 32px; height: 32px; padding: 6px; }
+  .member-grid[data-count="one"] .member-name,
+  .member-grid[data-count="two"] .member-name { font-size: 16px; }
   .topic-strip { padding: 0 12px 10px; }
 
   /* 结算 */
@@ -543,9 +625,21 @@ progress { width: 100%; height: 10px; accent-color: var(--blue); }
   .room-top-mid { display: none; }
   .member-grid { gap: 12px; padding: 10px; }
   .member-tile { width: 120px; height: 106px; gap: 6px; padding: 10px 8px; }
+  .member-grid[data-count] { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .member-grid[data-count] .member-tile { height: 106px !important; }
+  .member-grid[data-count] .member-avatar { width: 46px !important; height: 46px !important; font-size: 18px !important; }
   .member-grid.single .member-tile { width: 170px; height: 136px; }
   .member-avatar { width: 46px; height: 46px; font-size: 18px; }
   .member-grid.single .member-avatar { width: 62px; height: 62px; font-size: 26px; }
-  .member-mic { width: 20px; height: 20px; font-size: 10px; }
+  .member-mic { width: 20px; height: 20px; padding: 3px; }
   .topic-strip { display: none; }
 }
+/* 离开会议（所有参会人）与结束会议（仅主持人）并列 */
+.btn-leave { background: #3a4049; margin-right: 8px; }
+.btn-leave:hover { background: #4a515c; }
+.headphone-notice {
+  margin: 4px 0 12px; padding: 8px 12px; border-radius: 8px;
+  background: #fff6e5; color: #8a5a00; font-size: 13px; line-height: 1.5;
+}
+#btn-listen[aria-pressed="false"] .tool-icon { color: #ff6b66; }
+.room-banner { white-space: pre-line; }

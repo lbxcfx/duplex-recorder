@@ -11,8 +11,9 @@
  * 所有阈值取自 contracts PORTAL 组（方案 §2.1 单一真相源）。
  */
 import {
-  randomBytes, scryptSync, timingSafeEqual,
+  randomBytes, scrypt, scryptSync, timingSafeEqual,
 } from 'node:crypto';
+import { promisify } from 'node:util';
 import { PORTAL } from '../../../contracts/index.js';
 import { HttpError } from '../common/input.js';
 
@@ -23,8 +24,18 @@ const PHONE_RE = /^1\d{10}$/;
 /** 邮箱：宽松但实用的形态校验（不做 RFC 全量）。 */
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
-/** scrypt 参数（OWASP 建议量级；同步 API，注册/登录频次极低可接受）。 */
+/**
+ * scrypt 参数（OWASP 建议量级）。单次约 75ms CPU：HTTP 路由一律走异步版本
+ * （libuv 线程池），否则开会高峰批量登录会阻塞事件循环，卡住所有人的实时语音与上传。
+ */
 const SCRYPT = Object.freeze({ N: 16384, r: 8, p: 1, keylen: 32 });
+const scryptAsync = promisify(scrypt);
+
+/** 登录失败节流：同一账号标识在窗口内失败达到上限即锁定一段时间（防暴力破解 / 防 CPU 耗尽）。 */
+export const LOGIN_THROTTLE = Object.freeze({ MAX_FAILURES: 5, WINDOW_MS: 15 * 60_000, LOCK_MS: 15 * 60_000 });
+
+/** 未知账号也跑一次等价哈希，避免通过响应耗时探测账号是否存在 */
+const DUMMY_STORED = { salt: '00'.repeat(16), hash: '00'.repeat(SCRYPT.keylen) };
 
 /**
  * 判断登录标识的形态。
@@ -60,6 +71,22 @@ export function hashPassword(password) {
 export function verifyPassword(password, stored) {
   const expected = Buffer.from(stored.hash, 'hex');
   const actual = scryptSync(password, Buffer.from(stored.salt, 'hex'), expected.length, {
+    N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p,
+  });
+  return timingSafeEqual(expected, actual);
+}
+
+/** @param {string} password @returns {Promise<{salt: string, hash: string}>} */
+export async function hashPasswordAsync(password) {
+  const salt = randomBytes(16);
+  const hash = await scryptAsync(password, salt, SCRYPT.keylen, { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p });
+  return { salt: salt.toString('hex'), hash: hash.toString('hex') };
+}
+
+/** @param {string} password @param {{salt: string, hash: string}} stored @returns {Promise<boolean>} */
+export async function verifyPasswordAsync(password, stored) {
+  const expected = Buffer.from(stored.hash, 'hex');
+  const actual = await scryptAsync(password, Buffer.from(stored.salt, 'hex'), expected.length, {
     N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p,
   });
   return timingSafeEqual(expected, actual);
@@ -140,6 +167,95 @@ export class AuthService {
     /** @type {Map<string, {userId: string, expiresAt: number}>} token → 会话 */
     this._tokens = new Map();
     this._seq = 0;
+    /** @type {Map<string, {count: number, firstAt: number, lockedUntil: number}>} 登录失败计数 */
+    this._failures = new Map();
+  }
+
+  /** @param {string} key */
+  _assertNotLocked(key) {
+    const f = this._failures.get(key);
+    if (f && f.lockedUntil > this._now()) {
+      const min = Math.ceil((f.lockedUntil - this._now()) / 60_000);
+      throw new HttpError(429, `登录失败次数过多，请 ${min} 分钟后再试`);
+    }
+  }
+
+  /** @param {string} key */
+  _recordFailure(key) {
+    const now = this._now();
+    let f = this._failures.get(key);
+    if (!f || now - f.firstAt > LOGIN_THROTTLE.WINDOW_MS) f = { count: 0, firstAt: now, lockedUntil: 0 };
+    f.count += 1;
+    if (f.count >= LOGIN_THROTTLE.MAX_FAILURES) f.lockedUntil = now + LOGIN_THROTTLE.LOCK_MS;
+    this._failures.set(key, f);
+    // 防止失败计数表被大量随机标识撑大
+    if (this._failures.size > 10_000) {
+      for (const [k, v] of this._failures) {
+        if (now - v.firstAt > LOGIN_THROTTLE.WINDOW_MS && v.lockedUntil <= now) this._failures.delete(k);
+      }
+    }
+  }
+
+  /**
+   * 为已验证身份的用户签发令牌。
+   * @param {string} userId
+   * @returns {{token: string, user: object}}
+   */
+  issueToken(userId) {
+    const user = this._users.get(userId);
+    if (!user) throw new HttpError(404, '账号不存在');
+    this._gcTokens();
+    const token = randomBytes(32).toString('hex');
+    this._tokens.set(token, {
+      userId,
+      expiresAt: this._now() + PORTAL.TOKEN_TTL_HOURS * 3_600_000,
+    });
+    this._onChange();
+    return { token, user: this.publicProfile(user) };
+  }
+
+  /**
+   * 异步注册（HTTP 路由使用）：密码哈希在线程池计算，不阻塞事件循环。
+   * @param {object} input
+   * @returns {Promise<object>} 公开账号信息
+   */
+  async registerAsync(input) {
+    const v = validateRegistration(input);
+    const assertFree = () => {
+      for (const [type, value] of [['username', v.username], ['phone', v.phone], ['email', v.email]]) {
+        if (value && this._index.has(`${type}:${value.toLowerCase()}`)) {
+          throw new HttpError(409, `该${{ username: '用户名', phone: '手机号', email: '邮箱' }[type]}已被注册`);
+        }
+      }
+    };
+    assertFree();
+    const { salt, hash } = await hashPasswordAsync(v.password);
+    assertFree();   // 哈希期间可能有并发注册抢占同一标识
+    return this._insertUser(v, salt, hash);
+  }
+
+  /**
+   * 异步登录（HTTP 路由使用）：失败节流 + 线程池哈希 + 统一耗时。
+   * @param {string} identifier
+   * @param {string} password
+   * @returns {Promise<{token: string, user: object}>}
+   */
+  async loginAsync(identifier, password) {
+    const type = identifierType(identifier);
+    if (!type || typeof password !== 'string' || password.length === 0) {
+      throw new HttpError(400, '请输入用户名/手机号/邮箱和密码');
+    }
+    const key = `${type}:${identifier.trim().toLowerCase()}`;
+    this._assertNotLocked(key);
+    const userId = this._index.get(key);
+    const user = userId ? this._users.get(userId) : null;
+    const ok = await verifyPasswordAsync(password, user ?? DUMMY_STORED);
+    if (!user || !ok) {
+      this._recordFailure(key);
+      throw new HttpError(401, '账号或密码不正确');
+    }
+    this._failures.delete(key);
+    return this.issueToken(userId);
   }
 
   _allocUserId() {
@@ -159,8 +275,12 @@ export class AuthService {
         throw new HttpError(409, `该${{ username: '用户名', phone: '手机号', email: '邮箱' }[type]}已被注册`);
       }
     }
-    const userId = this._allocUserId();
     const { salt, hash } = hashPassword(v.password);
+    return this._insertUser(v, salt, hash);
+  }
+
+  _insertUser(v, salt, hash) {
+    const userId = this._allocUserId();
     const user = {
       userId,
       username: v.username,

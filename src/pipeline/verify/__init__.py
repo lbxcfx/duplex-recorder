@@ -39,7 +39,7 @@ def layer1_equal_length(files: dict[str, Path], n: int,
         if len(raw) != 44 + 2 * n:
             rep.problems.append(f"{label}: 文件字节数 {len(raw)} 应为 {44 + 2 * n}")
         if raw[:44] != wav_header(n, sr):
-            rep.problems.append(f"{label}: WAV 头字段不匹配（16000/1ch/16bit/dataSize=2N）")
+            rep.problems.append(f"{label}: WAV 头字段不匹配（{sr}/1ch/16bit/dataSize=2N）")
         try:
             x, got_sr = read_wav16(p)
             if len(x) != n:

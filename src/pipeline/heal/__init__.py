@@ -79,7 +79,8 @@ def _subtract(gap: Interval, covered: list[Interval]) -> list[Interval]:
 
 
 def plan_heal_span(spans: list[Interval], coverage: list[Interval],
-                   ref_mask: np.ndarray, frame_samples: int) -> HealPlan:
+                   ref_mask: np.ndarray, frame_samples: int,
+                   total_samples: int | None = None) -> HealPlan:
     """按**期望开麦区间**（spans）与实际覆盖（coverage）求缺块。
 
     与 plan_heal_segment 的区别：期望区间来自原始 recording_segments
@@ -100,8 +101,13 @@ def plan_heal_span(spans: list[Interval], coverage: list[Interval],
                 break
         if cursor < e:
             gaps.append((cursor, e))
-    ok_runs = _mask_ok_runs(ref_mask, frame_samples,
-                            (len(ref_mask)) * frame_samples)
+    # 末帧可能不满 960 采样：可补区间必须钳到参考轨真实长度，否则
+    # healable 越过轨尾 → 拷贝被静默截短、heal ratio 虚高
+    total = (int(total_samples) if total_samples is not None
+             else len(ref_mask) * frame_samples)
+    if total_samples is not None:
+        gaps = [(a, min(b, total)) for a, b in gaps if a < total]
+    ok_runs = _mask_ok_runs(ref_mask, frame_samples, total)
     plan = HealPlan(gaps=gaps)
     for g in gaps:
         covered = _intersect(g, ok_runs)
@@ -131,8 +137,13 @@ def plan_heal_segment(coverage: list[Interval], seg_start: int, seg_len: int,
     f0 = seg_start // frame_samples
     f1 = (seg_start + seg_len + frame_samples - 1) // frame_samples
     sub = np.asarray(ref_mask)[f0:f1]
-    ok_runs = _mask_ok_runs(sub, frame_samples, seg_len)
-    ok_abs = [(seg_start + s, seg_start + e) for s, e in ok_runs]
+    # 子掩码的第 0 帧对应绝对位置 f0×frame（而非 seg_start）：seg_start 不是
+    # 960 的整数倍时，按 seg_start 还原会让可补区间整体错位最多 959 采样
+    base = f0 * frame_samples
+    seg_end = seg_start + seg_len
+    ok_runs = _mask_ok_runs(sub, frame_samples, len(sub) * frame_samples)
+    ok_abs = [(max(seg_start, base + s), min(seg_end, base + e)) for s, e in ok_runs]
+    ok_abs = [(a, b) for a, b in ok_abs if b > a]
     plan = HealPlan(gaps=abs_gaps)
     for g in abs_gaps:
         covered = _intersect(g, ok_abs)

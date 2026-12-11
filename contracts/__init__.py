@@ -35,7 +35,12 @@ PORTAL = CONSTANTS["PORTAL"]
 
 RAW_SAMPLE_RATE: int = A["RAW_SAMPLE_RATE"]
 OUT_SAMPLE_RATE: int = A["OUT_SAMPLE_RATE"]
+LIVE_SAMPLE_RATE: int = A["LIVE_SAMPLE_RATE"]
 FRAME_SAMPLES_RAW: int = A["FRAME_SAMPLES_RAW"]
+LIVE_FRAME_SAMPLES: int = A["LIVE_FRAME_SAMPLES"]
+
+#: manifest 结构版本（v3.1：交付 48k、参考轨 16k；target_samples 取代 target_samples_16k）
+MANIFEST_SCHEMA_VERSION = "2.0"
 
 MASK_OK: int = RECORDER["MASK_OK"]
 MASK_LOSS: int = RECORDER["MASK_LOSS"]
@@ -43,19 +48,24 @@ MASK_PLC: int = RECORDER["MASK_PLC"]
 MASK_RECORDER_GAP: int = RECORDER["MASK_RECORDER_GAP"]
 
 
-def target_samples_16k(duration_ms: int) -> int:
-    """目标采样点数 N = round(D_ms × 16000 / 1000)。方案 v3.0 §3.1。"""
+def target_samples(duration_ms: int) -> int:
+    """交付轨目标采样点数 N = round(D_ms × OUT_SAMPLE_RATE / 1000)（48k）。方案 v3.1 §3.1。"""
     return round(duration_ms * OUT_SAMPLE_RATE / 1000)
 
 
-def ref_samples_raw(duration_ms: int) -> int:
-    """参考轨整场采样点数 = round(D_ms × 48000 / 1000)。方案 v3.0 §2.2 不变量 3。"""
+def raw_samples(duration_ms: int) -> int:
+    """原始域（48k）整场采样点数。"""
     return round(duration_ms * RAW_SAMPLE_RATE / 1000)
 
 
+def ref_samples(duration_ms: int) -> int:
+    """参考轨整场采样点数 = round(D_ms × LIVE_SAMPLE_RATE / 1000)（16k）。不变量 I3。"""
+    return round(duration_ms * LIVE_SAMPLE_RATE / 1000)
+
+
 def mask_length(sample_count: int) -> int:
-    """loss_mask 字节数 = ceil(sampleCount / FRAME_SAMPLES_RAW)。方案 v3.0 §2.3。"""
-    return math.ceil(sample_count / FRAME_SAMPLES_RAW)
+    """参考轨 loss_mask 字节数 = ceil(sampleCount / LIVE_FRAME_SAMPLES)（每 20ms 帧一字节）。"""
+    return math.ceil(sample_count / LIVE_FRAME_SAMPLES)
 
 
 def assert_constants_consistent() -> bool:
@@ -63,12 +73,20 @@ def assert_constants_consistent() -> bool:
     problems: list[str] = []
     if FRAME_SAMPLES_RAW != RAW_SAMPLE_RATE * A["FRAME_MS"] // 1000:
         problems.append("FRAME_SAMPLES_RAW 与 RAW_SAMPLE_RATE×FRAME_MS 不一致")
+    if LIVE_FRAME_SAMPLES != LIVE_SAMPLE_RATE * A["FRAME_MS"] // 1000:
+        problems.append("LIVE_FRAME_SAMPLES 与 LIVE_SAMPLE_RATE×FRAME_MS 不一致")
+    if RAW_SAMPLE_RATE % LIVE_SAMPLE_RATE != 0:
+        problems.append("RAW_SAMPLE_RATE 必须是 LIVE_SAMPLE_RATE 的整数倍")
+    if OUT_SAMPLE_RATE != RAW_SAMPLE_RATE:
+        problems.append("OUT_SAMPLE_RATE 必须等于 RAW_SAMPLE_RATE（方案 v3.1：交付 48k，不重采样）")
     if CHUNK["SAMPLES_RAW"] != RAW_SAMPLE_RATE * CHUNK["SEC"]:
         problems.append("CHUNK.SAMPLES_RAW 与 RAW_SAMPLE_RATE×CHUNK.SEC 不一致")
     if CHUNK["BYTES"] != CHUNK["SAMPLES_RAW"] * A["BYTES_PER_SAMPLE"]:
         problems.append("CHUNK.BYTES 与 SAMPLES_RAW×BYTES_PER_SAMPLE 不一致")
-    if RESAMPLE["CUTOFF_HZ"] >= OUT_SAMPLE_RATE / 2:
-        problems.append("RESAMPLE.CUTOFF_HZ 必须小于奈奎斯特频率 8000Hz（方案 §3.5）")
+    if RESAMPLE["CUTOFF_HZ"] >= LIVE_SAMPLE_RATE / 2:
+        problems.append("RESAMPLE.CUTOFF_HZ 必须小于实时链路奈奎斯特频率 8000Hz")
+    if RECORDER["MAX_SAMPLES_PER_PART"] % LIVE_FRAME_SAMPLES != 0:
+        problems.append("RECORDER.MAX_SAMPLES_PER_PART 必须是 LIVE_FRAME_SAMPLES 的整数倍")
     if MUTE["STOP_MIC_TRACK_ON_MUTE"] is not False:
         problems.append("STOP_MIC_TRACK_ON_MUTE 必须为 False（方案 v3.0 §3.2 / H1）")
     for key in ("ECHO_CANCELLATION", "NOISE_SUPPRESSION", "AUTO_GAIN_CONTROL", "VOICE_ISOLATION"):
@@ -88,7 +106,9 @@ def assert_constants_consistent() -> bool:
 __all__ = [
     "CONSTANTS", "A", "CHUNK", "SESSION", "SPEAKER", "MUTE", "CAPTURE", "BUFFER",
     "RECORDER", "ALIGN", "HEAL", "RESAMPLE", "MIX", "QC", "BIAS", "NAMING", "RTT",
-    "RAW_SAMPLE_RATE", "OUT_SAMPLE_RATE", "FRAME_SAMPLES_RAW",
+    "RAW_SAMPLE_RATE", "OUT_SAMPLE_RATE", "LIVE_SAMPLE_RATE",
+    "FRAME_SAMPLES_RAW", "LIVE_FRAME_SAMPLES", "MANIFEST_SCHEMA_VERSION",
     "MASK_OK", "MASK_LOSS", "MASK_PLC", "MASK_RECORDER_GAP",
-    "target_samples_16k", "ref_samples_raw", "mask_length", "assert_constants_consistent",
+    "target_samples", "raw_samples", "ref_samples", "mask_length",
+    "assert_constants_consistent",
 ]

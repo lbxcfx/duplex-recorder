@@ -251,7 +251,11 @@ export class WsConnection extends EventEmitter {
     this._closeSent = false;
     /** @type {boolean} */
     this.closed = false;
+    /** 最近一次收到对端任何数据的时刻（Date.now 毫秒，仅用于存活检测，不进时间轴） */
+    this.lastSeenAt = Date.now();
 
+    // 实时语音：禁用 Nagle，20ms 小帧不被合并延迟
+    socket.setNoDelay?.(true);
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('close', () => this._onSocketClose());
     socket.on('error', (e) => this.emit('error', e));
@@ -259,6 +263,7 @@ export class WsConnection extends EventEmitter {
 
   /** @param {Buffer} chunk */
   _onData(chunk) {
+    this.lastSeenAt = Date.now();
     let messages;
     try {
       messages = this._parser.push(chunk);
@@ -302,6 +307,17 @@ export class WsConnection extends EventEmitter {
     this._write(encodeFrame(OP.BINARY, payload));
   }
 
+  /** @returns {number} 套接字尚未写出的字节数（背压判断用） */
+  get bufferedBytes() {
+    return this._socket.writableLength ?? 0;
+  }
+
+  /** 强制断开（存活检测超时 / 对端不响应 close 时使用）。 */
+  terminate() {
+    this._closeSent = true;
+    if (!this._socket.destroyed) this._socket.destroy();
+  }
+
   /** @param {Buffer} [payload] */
   ping(payload = Buffer.alloc(0)) {
     this._write(encodeFrame(OP.PING, payload));
@@ -318,6 +334,9 @@ export class WsConnection extends EventEmitter {
     if (!this.closed && !this._socket.destroyed) {
       this._socket.write(encodeFrame(OP.CLOSE, encodeClosePayload(code, reason)));
       this._socket.end();
+      // 对端不回 close / 不关 TCP 时兜底销毁，避免半开连接泄漏
+      const t = setTimeout(() => this.terminate(), 5000);
+      t.unref?.();
     }
   }
 

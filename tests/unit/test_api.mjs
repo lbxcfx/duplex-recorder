@@ -19,7 +19,7 @@ import { FakeClock } from '../../src/server/orchestrator/clock.js';
 import { ChunkUploadService } from '../../src/server/upload/chunks.js';
 import { InMemoryObjectStore, md5Hex } from '../../src/server/upload/store.js';
 import { RecorderRegistry } from '../../src/server/recorder/recorder.js';
-import { A, CHUNK, SESSION, refSamplesRaw, targetSamples16k } from '../../contracts/index.js';
+import { A, CHUNK, SESSION, refSamples, targetSamples } from '../../contracts/index.js';
 
 const silentLogger = { error: () => {} };
 
@@ -380,7 +380,7 @@ test('§3.1 会话生命周期：创建 → 进房 → 开始 → 结束 → 关
     assert.equal(e.status, 200);
     assert.equal(e.body.t_end_mono_ms, 1000);
     assert.equal(e.body.duration_ms, 1000);
-    assert.equal(e.body.target_samples_16k, targetSamples16k(1000));
+    assert.equal(e.body.target_samples, targetSamples(1000));
     assert.equal(e.body.state, State.UPLOADING);
 
     const cl = await call(url, '/api/session/s1/close', json('POST'));
@@ -655,7 +655,7 @@ test('manifest：无说话人元数据 → 409', async () => {
 test('§2.2 manifest 端到端：六条不变量全部通过', async () => {
   await withServer({}, async ({ url, clock, recorders }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);        // 48000
+    const total = refSamples(durationMs);        // 48000
 
     await bootSession(url);
     // 模拟 M6 送达媒体帧
@@ -664,10 +664,10 @@ test('§2.2 manifest 端到端：六条不变量全部通过', async () => {
     for (let i = 0; i < 10; i += 1) {
       rec.write({
         speakerId: 'spk01', seq: i, rtpTs: rtp,
-        samples: new Int16Array(A.FRAME_SAMPLES_RAW).fill(1000),
+        samples: new Int16Array(A.LIVE_FRAME_SAMPLES).fill(1000),
         plc: false, arrivalMonoMs: i * 20,
       });
-      rtp += A.FRAME_SAMPLES_RAW;
+      rtp += A.LIVE_FRAME_SAMPLES;
     }
 
     // 本地轨：一个分段、一个分片，恰好覆盖
@@ -701,10 +701,10 @@ test('§2.2 manifest 端到端：六条不变量全部通过', async () => {
     assert.equal(r.status, 200, JSON.stringify(r.body));
 
     const m = r.body;
-    assert.equal(m.schema_version, '1.0');
+    assert.equal(m.schema_version, '2.0');
     assert.equal(m.session_id, 's1');
     assert.equal(m.duration_ms, durationMs);
-    assert.equal(m.target_samples_16k, targetSamples16k(durationMs));
+    assert.equal(m.target_samples, targetSamples(durationMs));
     assert.equal(m.anchor_mode, 'arrival');
     assert.equal(m.speakers.length, 1);
 
@@ -723,12 +723,12 @@ test('§2.2 manifest 端到端：六条不变量全部通过', async () => {
 test('§2.2 manifest：分片缺失 → 不变量 I4 违反 → 409 且带不变量编号', async () => {
   await withServer({}, async ({ url, clock, recorders }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     const rec = recorders.ensure('s1', 'spk01', 0);
     rec.write({
       speakerId: 'spk01', seq: 0, rtpTs: 0,
-      samples: new Int16Array(A.FRAME_SAMPLES_RAW).fill(1000),
+      samples: new Int16Array(A.LIVE_FRAME_SAMPLES).fill(1000),
       plc: false, arrivalMonoMs: 0,
     });
 
@@ -778,7 +778,7 @@ test('§3.1 tick：达 45min 硬上限 → 自动 CLOSING，T_end 精确钉在�
 
     const r = await call(url, '/api/session/s1');
     assert.equal(r.body.duration_ms, SESSION.MAX_SEC * 1000);
-    assert.equal(r.body.target_samples_16k, targetSamples16k(SESSION.MAX_SEC * 1000));
+    assert.equal(r.body.target_samples, targetSamples(SESSION.MAX_SEC * 1000));
   });
 });
 
@@ -814,12 +814,12 @@ test('§3.1 tick：录制 Bot 离开不触发全员离开', async () => {
 test('参考轨落盘幂等：多次请求 manifest 只 finalize 一次', async () => {
   await withServer({}, async ({ url, clock, recorders }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     const rec = recorders.ensure('s1', 'spk01', 0);
     rec.write({
       speakerId: 'spk01', seq: 0, rtpTs: 0,
-      samples: new Int16Array(A.FRAME_SAMPLES_RAW).fill(1000),
+      samples: new Int16Array(A.LIVE_FRAME_SAMPLES).fill(1000),
       plc: false, arrivalMonoMs: 0,
     });
     await call(url, '/api/upload/s1/spk01/1/0', putChunk(pcm(total), { sampleCount: total }));
@@ -843,7 +843,7 @@ test('参考轨落盘幂等：多次请求 manifest 只 finalize 一次', async 
 test('§3.1 全员尾块齐备 → 自动 CLOSED（无需手动 close），manifest 自动落盘', async () => {
   await withServer({}, async ({ url, clock, recorders }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
 
     const rec = recorders.ensure('s1', 'spk01', 0);
@@ -851,10 +851,10 @@ test('§3.1 全员尾块齐备 → 自动 CLOSED（无需手动 close），manif
     for (let i = 0; i < 10; i += 1) {
       rec.write({
         speakerId: 'spk01', seq: i, rtpTs: rtp,
-        samples: new Int16Array(A.FRAME_SAMPLES_RAW).fill(1000),
+        samples: new Int16Array(A.LIVE_FRAME_SAMPLES).fill(1000),
         plc: false, arrivalMonoMs: i * 20,
       });
-      rtp += A.FRAME_SAMPLES_RAW;
+      rtp += A.LIVE_FRAME_SAMPLES;
     }
     await call(url, '/api/upload/s1/spk01/1/0', putChunk(pcm(total, 7), {
       sampleCount: total, firstSampleIndex: 0,
@@ -883,7 +883,7 @@ test('§3.1 全员尾块齐备 → 自动 CLOSED（无需手动 close），manif
 test('§3.1 尾块未齐备 → 不自动关闭（等待 24h 超时收尾）', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     const half = total / 2;
     await bootSession(url);
     clock.advance(durationMs);
@@ -914,7 +914,7 @@ test('§3.1 尾块未齐备 → 不自动关闭（等待 24h 超时收尾）', a
 test('§3.1 多人房间：任一说话人尾块未齐 → 不关闭', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await call(url, '/api/session', json('POST', {
       sessionId: 's1', topic: 't', language: 'de', recordTime: '20261209_180000',
     }));
@@ -954,7 +954,7 @@ test('§3.1 多人房间：任一说话人尾块未齐 → 不关闭', async () 
 test('§3.1 自动关房后 POST /close 幂等（200 already_closed），不重复迁移', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     clock.advance(durationMs);
     await call(url, '/api/session/s1/end', json('POST', { reason: 'manual' }));
@@ -982,7 +982,7 @@ test('§3.1 自动关房后 POST /close 幂等（200 already_closed），不重�
 test('§2.4 自动关房后：已到账分片重放仍 200 duplicate，新分片仍 409', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     clock.advance(durationMs);
     await call(url, '/api/session/s1/end', json('POST', { reason: 'manual' }));
@@ -1013,7 +1013,7 @@ test('§2.4 自动关房后：已到账分片重放仍 200 duplicate，新分片
 test('§3.1 /end 时尾块与元数据已齐备 → 立即自动 CLOSED（不必等下一次 PUT）', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     // 录制期就把分片与元数据全部送达（此时仍是 RECORDING，不应关闭）
     const up = await call(url, '/api/upload/s1/spk01/1/0', putChunk(pcm(total, 7), {
@@ -1039,7 +1039,7 @@ test('§3.1 /end 时尾块与元数据已齐备 → 立即自动 CLOSED（不必
 test('§3.1 有分片但未声明分段 → 不自动关房（矛盾数据不得放进 manifest）', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     clock.advance(durationMs);
     await call(url, '/api/session/s1/end', json('POST', { reason: 'manual' }));
@@ -1058,7 +1058,7 @@ test('§3.1 有分片但未声明分段 → 不自动关房（矛盾数据不得
 test('§3.1 分片引用未声明的 segment_id → 不自动关房', async () => {
   await withServer({}, async ({ url, clock }) => {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await bootSession(url);
     clock.advance(durationMs);
     await call(url, '/api/session/s1/end', json('POST', { reason: 'manual' }));

@@ -172,6 +172,37 @@
 - **单人/掉人房间**：第三层门禁会按 §3.4.3 ⑥ 阻断，交付物不产出（预期行为）。
 - **WAL 兼容**：旧快照无 `presenceLog`，恢复时由 `participants` 反推（同一 identity 的多次进离房只保留最后一段）。
 
+## 5.2 2026-12-11 变更：闭麦不传不录、交付流水线去掉 VAD
+
+**闭麦不上行、未开麦不录制**（节约带宽与存储）
+- 客户端：整帧处于闭麦的实时媒体帧不再上行（此前发全零帧，每人 ≈0.77 Mbps）。跨开/闭麦边界的帧照常发送；恢复上行的首帧带 `muted_frames`（紧邻其前未发送的帧数）。worklet 的 FRAME 消息新增 `silent` 标记；硬上限兜底（forceCapture）不标 silent，照常上行。
+- 服务端参考轨：`muted_frames` 区间记为数字静音（音频 0、mask=0），与此前发全零帧时逐位一致，不计入 `lossFrames`（另计 `mutedFrames`）；声明值钳到 seq 缺口之内，缺口中更早的部分仍标 loss。
+- 全程未开麦（无分段、无分片）的参会人：不落参考轨（此前每人整场全零参考轨，45 分钟 ≈ 260MB），不进 `manifest.speakers` 与交付物，只在 `manifest.skipped_speakers`（假名 person_id + `reason: never_unmuted`）与标注 `skipped_speakers` / `qa.skipped_speaker_count` 留名。全员未开麦时流水线以 `blocked_stage: input` 结束、不产出交付物。
+- 首次开麦前的参考轨区间由"mask=0 的全零"变为"mask=1（无数据）"；流水线只在开麦区间内使用参考轨，交付物不受影响。
+- 兼容：旧客户端（不带 `silent` / `muted_frames`）行为不变。
+
+**交付流水线不跑 VAD**
+- 删除：`speech_duration_sec`、`is_valid_speaker`、`interactions`、`qa.valid_speaker_count` / `valid_person_count` / `overlap_ratio` / `interruption_count` / `suspected_processing_detected`、meta 的 `valid_speaker_count`，以及 CLI 参数 `--vad` / `--vad-model` / `--strict-vad`。
+- 随之停用的判据："有效语音占比 < 25% 作废"（第三层硬门禁）与"疑似被处理"检测（未标定、原本只告警）。"时长 < 5 分钟作废"只看时长，保留。
+- Δ2 对齐只按参考轨 mask==0 选窗，静音窗由零能量检查与 PSR 门限剔除；合成数据实测偏差 ≈2 采样 / ≈2ppm，远低于 5ms 残差门限。
+- 频谱质检改用整条开麦数据；参考带完全无能量（数字静音）时不下结论，避免 0/0 被误判为窄带硬拦截。
+- `src/pipeline/vad` 保留，供需要时对交付轨另行统计；统计结果可经 `PUT /api/session/:id/qa` 回传 M5 报表。
+
+## 5.3 2026-12-11 变更：交付 48k、会中实时语音与参考轨 16k（方案 v3.1）
+
+- **契约**：`OUT_SAMPLE_RATE` 48000；新增 `LIVE_SAMPLE_RATE` 16000 / `LIVE_FRAME_SAMPLES` 320；`RECORDER.MAX_SAMPLES_PER_PART` 4,800,000（300s@16k）；派生量改为 `targetSamples`（48k）、`refSamples`（16k）、`maskLength`（按 320）。旧名 `targetSamples16k` / `refSamplesRaw` 删除。JS / Python 两侧一致性自检新增 LIVE 帧、RAW%LIVE、OUT==RAW、截止频率 < LIVE/2 等断言。
+- **客户端**：`Decimator3`（95 抽头 Blackman 窗 sinc，7kHz 截止）移到 `src/client/capture/decimate.js`，媒体帧在发送前抽取为 320 采样；`rtpTs` 走 16k 时钟（`floor(idx48/3)`），`seq` 不变；帧另带 48k 的 `endSampleIndex` 供房间计时。本地分片仍为 48k 原样。
+- **服务端**：transport 校验 `samples === 320`，直接转发（不再每成员维护抽取器）；参考轨录制器 16k；manifest `schema_version` 2.0、`target_samples`、`sample_rate`、`ref_sample_rate`，I3 校验 part `sample_rate == 16000`。
+- **流水线**：`load_ref_track` 在 16k 域拼接与校验后用 soxr VHQ 流式升到 48k（与理想内插 0 lag、残差 −80dB）；交付不再重采样，`resample_to_16k` 删除；分轨算完即写盘，混音逐轨读回累加；串音在 16k 分析副本上算。**混音读回不用 `np.memmap`**——共享存储上 mmap 返回 ENODEV（全链路测试实测）。
+- **不兼容**：旧客户端（发 960 采样帧）会被 transport 拒收，须与服务端同时升级；1.0 manifest 被流水线拒收（旧场次须用旧版流水线处理）。
+- **已知取舍**：客户端抽取 FIR 群时延 ≈1ms（47 采样 @48k），对所有人相同，由 Δ2 对齐吸收；热备补洞区间只有 < 8kHz 内容（标注 `source=ref`）。
+
+## 5.4 2026-12-11 变更：会中界面（话筒电平、会中换麦、移动端布局）
+
+- **话筒图标**（`src/client/ui/micicon.js`）：竖直矢量话筒，开麦时胶囊内绿色随人声电平涨落（与会前检测同口径，底噪/非人声不涨），闭麦红色 + 斜杠。工具栏、成员卡片、成员列表共用；他人电平取自下行实时语音（收听关闭时不可得）；说话者头像亮绿圈。替换了 emoji（🎤 自带斜角、无 emoji 字体时显示为方框）。
+- **会中换麦**：话筒旁 ^ 菜单（桌面"设备"按钮、移动端"更多 → 选择麦克风"同入口）列出麦克风并可切换；`CaptureEngine.restartInput` 切换后记住新设备（拔线自动重连沿用新设备）。**规则变更**：此前要求"换麦须重新入会"。现在每次切换记入元数据 `device_switch_events`（`audio_sample_index` / 新旧设备名 / `reason: user|auto_reconnect`），入会设备记 `mic_device_label`，均进 manifest。流水线标注只输出切换时刻 `device_switch_sec` 与 `qa.device_switched_speakers`，并告警；**设备名不进交付物**（蓝牙设备名常含人名）。
+- **移动端布局**：成员宫格按人数分档放大铺满（1/2 人单列大卡，3–4 人双列）；工具栏"邀请/设备"收进"更多"；顶栏去掉与"采集中"重复的"进行中"（异常状态仍显示），会议号收进"邀请"；"收听他人：开"缩为"收听：开"不再折行。头像取色改 FNV 哈希，相近 identity 不再撞色。
+
 ## 6. 运行方式
 
 ```bash
@@ -180,3 +211,57 @@ npm test               # JS 单测
 python -m pytest tests/ -q                    # Python 全量
 python -m src.pipeline.cli --manifest <m.json> --store <root> --out <dir>
 ```
+---
+
+## 6. 第三轮：上线加固（2026-12-10，在线会议形态 + 多会议并发）
+
+本轮以"像腾讯会议/Zoom 一样按会议号开会、多会议并发、可稳定上线"为目标，重新审查前端、服务端、离线流水线三层，并以**真浏览器端到端 + 服务端压测**验收。
+
+### 6.1 服务端
+
+| 问题 | 后果 | 修复 |
+|---|---|---|
+| 参考轨整场常驻内存且会后不释放（每人每分钟 ≈5.8MB） | 多场会议后进程 OOM | 旧页**异步**落盘（`spool/`）+ 页缓冲复用池；finalize 后释放；每人常驻 ≤3 页 |
+| 重启后已落盘参考轨索引丢失 | manifest 永久违反 I3，交付不了 | `.done.json` 完成标记 + 启动 `rehydrate()`；录制中崩溃从落盘页恢复，掩码只覆盖已落盘区间 |
+| 从未发媒体帧/重启丢失的说话人无参考轨 | 同上（I3） | finalize 按说话人幂等补齐整场"全 loss"参考轨；同一会话 finalize 串行 |
+| 24h 尾块超时在重启后被推迟"旧进程运行时长" | 交付延迟 | `uploadingSinceMonoMs` 随时钟重定基 |
+| CREATED 状态的媒体帧以 now 充当 T0 写参考轨 | 参考轨永久错位 | 只接收 RECORDING 期间的帧；越过硬上限的帧丢弃（防内存撑爆） |
+| 任何参会人可结束全场；运维接口免鉴权；WS 录制 Bot 免鉴权；identity/speakerId 由客户端自报 | 误操作/恶意关房、冒充他人写数据 | 主持人才能结束会议；`ADMIN_TOKEN` / `RECORDER_TOKEN`；identity/speakerId 绑定账号 |
+| 同步 scrypt 每次登录阻塞 75ms；无失败节流 | 入会高峰卡住全体实时语音；可暴力破解 | 线程池异步哈希；5 次失败锁 15 分钟 |
+| 半开 TCP（手机断网）永远算在线 | 全员离开/在线人数判定失真 | 服务端心跳：10s 无数据发 ping，30s 判失联 |
+| 参会人听不到彼此 | 不是"在线会议" | 服务端 48k→16k 抽取（FIR）按源下行转发，接收端积压即丢帧 |
+| 结束后仍可加入、房间对象/报表不释放或重启即丢 | 会议无法自动关房、报表丢失 | 已结束会议拒绝加入；空房释放；manifest / QA 持久化并在启动时恢复 |
+
+### 6.2 浏览器客户端
+
+- **致命缺陷（真浏览器 E2E 发现）**：采集 worklet 转移缓冲后读取 `pcm.length`（已分离 → 0），采样索引永不前进，分片/分段/参考轨全部错位。已修复，并新增以真实 transfer 语义运行 worklet 的单测（旧实现 3/3 失败）。
+- 每次入会独立 identity/speakerId；入会顺序"先设备后入房"且失败全量回滚；WS 超时/指数退避重连/背压丢帧。
+- 本地索引与房间时间轴对齐（晚入会者此前与房间时间轴差数秒至数分钟）。
+- 断点续传：元数据快照 + **每 5s 在录分片检查点**（刷新/崩溃丢失窗口 30s → ≈5s），回主页时自动续传残留库。
+- 入会即闭麦的幽灵分段、AudioContext 挂起/设备无输入（记为 `capture_gap_events`）、IndexedDB 写失败≠溢出、结算无限重试。
+- 主持人/参会人角色（结束会议 vs 离开会议）；实时收听（抖动缓冲 + 独立播放上下文，入会前提示佩戴耳机）。
+
+### 6.3 离线流水线
+
+- 贴回 drift 符号错误且 drift 被补偿两次（45min/30ppm 末端错位约 160ms）→ 修复，注入 ±100ppm 后尾端残差 ≤2 采样。
+- 内存：10 分钟双人 3.2GB → 0.6GB（按说话人流式处理、分块互相关）；交互统计 O(n²) → 双指针。
+- 中文主题命名崩溃、多会话 path_mapping 互相覆盖、失败残留半套交付物（改为暂存目录原子发布）、Silero 缺依赖崩溃等。
+- 新字段：`person_id`（同一人多次入会归并）、`capture_gap_events`、`capture_sample_rate_hz`。
+
+### 6.4 验收证据
+
+| 项 | 结果 |
+|---|---|
+| Node 单测 / 集成 | 433+ / 8 全过 |
+| Python 单测 / 集成 | 108 过（7 Silero 用例缺 onnxruntime 跳过）/ 12 过 |
+| 服务端压测：3 会议 × 15 人 × 90s 实时上行（2250 帧/s）+ 全量下行 | 下行送达率 100%；参考轨 45/45 整场等长；事件循环 p99 ≈14ms、最大 ≈90ms；RSS ≈420MB |
+| 真浏览器 E2E（2×Chromium，5.5 分钟会议，中途刷新重进） | 入会、互听、离开/结束、残留续传、自动关房、manifest 校验、流水线交付全部通过 |
+
+### 6.5 遗留与上线前须知
+
+1. **单进程单机部署**：压测上限约 3 场 × 15 人（单核）；更大规模需按会议分片到多进程/多机（会话状态目前在进程内 + 本地 WAL）。
+2. **下行为未压缩 16k PCM**：每人下行 ≈256kbps ×（N−1），15 人会议约 3.6Mbps；弱网用户建议后续换 Opus 或接入 SFU（LiveKit）。
+3. **必须佩戴耳机**：回声消除按采集契约关闭，外放会把他人声音录进本人轨道。
+4. 参会人中途崩溃且**再也不回来**时，其上一尝试缺元数据，会议要等 24h 超时才按截断规则收尾（数据由参考轨热备兜底）。
+5. 客户端 md5 仍在主线程（每 30s 一次 2.88MB），低端手机偶发卡顿；iOS Safari / Firefox 的回退路径未在真机验证。
+6. 端到端测试使用假麦克风；正式上线前仍需按方案 M1 PoC 用真实设备做一次多机实测（跨端偏移 `e_i`、自检阈值标定）。

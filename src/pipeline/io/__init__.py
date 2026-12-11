@@ -1,8 +1,10 @@
 """M11 io：PCM/WAV/mask 读写、manifest 校验与对象存储抽象。
 
 方案 v3.0 §2.2 / §2.3 / §4.1：
-  - PCM16LE mono 原始域文件（raw/ 与 ref/）；
-  - loss_mask：uint8，每 20ms 帧一字节，长度 = ceil(sample_count / 960)；
+  - PCM16LE mono：本地分片 raw/ 为 48k；参考轨 ref/ 为 16k（方案 v3.1，实时链路原样）；
+  - loss_mask：uint8，每 20ms 帧一字节，长度 = ceil(ref_sample_count / 320)；
+  - load_ref_track 读入 16k 参考轨后升采样到 48k 原始域，下游对齐/补洞/贴回
+    仍在 48k 原始域进行（每个掩码帧对应 960 个原始域采样）；
   - manifest 是流水线唯一输入，六条不变量在消费前必须重新断言
     （不信任生产端——文件可能被截断/篡改/传输损坏）。
 """
@@ -17,7 +19,8 @@ from typing import Any, Protocol
 import numpy as np
 
 from contracts import (
-    A, RECORDER, SESSION, mask_length, ref_samples_raw, target_samples_16k,
+    A, MANIFEST_SCHEMA_VERSION, RECORDER, SESSION, mask_length, raw_samples,
+    ref_samples, target_samples,
 )
 
 
@@ -115,12 +118,17 @@ def write_mask(path: str | Path, mask: np.ndarray) -> None:
     p.write_bytes(m.tobytes())
 
 
-def expand_mask(mask: np.ndarray, sample_count: int) -> np.ndarray:
-    """帧级掩码 → 采样级掩码（长度 == sample_count）。§2.3。"""
-    if len(mask) != mask_length(sample_count):
-        raise ValueError(
-            f"mask 长度 {len(mask)} 应为 {mask_length(sample_count)}")
-    frame = A["FRAME_SAMPLES_RAW"]
+def expand_mask(mask: np.ndarray, sample_count: int,
+                frame: int | None = None) -> np.ndarray:
+    """帧级掩码 → 采样级掩码（长度 == sample_count）。§2.3。
+
+    掩码每 20ms 一帧；frame 为一帧对应的采样数——缺省按 48k 原始域（960），
+    即参考轨已由 load_ref_track 升到 48k 之后的口径。16k 域请传 LIVE_FRAME_SAMPLES。
+    """
+    frame = int(frame or A["FRAME_SAMPLES_RAW"])
+    expect = -(-sample_count // frame)
+    if len(mask) != expect:
+        raise ValueError(f"mask 长度 {len(mask)} 应为 {expect}")
     return np.repeat(mask, frame)[:sample_count]
 
 
@@ -139,6 +147,13 @@ def validate_manifest(m: dict) -> None:
     """
     problems: list[tuple[str, str]] = []
 
+    # 结构版本：v3.1 起交付 48k、参考轨 16k；旧版（1.0：16k 交付 / 48k 参考轨）口径不同，
+    # 按新口径硬算会得到错误时长与错位的参考轨，必须显式拒绝
+    if m.get("schema_version") != MANIFEST_SCHEMA_VERSION:
+        raise ManifestInvariantError(
+            f"manifest schema_version={m.get('schema_version')!r}，本流水线只接受 "
+            f"{MANIFEST_SCHEMA_VERSION!r}（方案 v3.1：交付 48k、参考轨 16k）", "schema")
+
     # I1: duration == t_end − t0，且 0 < duration ≤ MAX_SEC×1000
     t0, t_end = m.get("t0_mono_ms"), m.get("t_end_mono_ms")
     if t0 is None or t_end is None:
@@ -152,12 +167,12 @@ def validate_manifest(m: dict) -> None:
         if d > SESSION["MAX_SEC"] * 1000:
             problems.append(("I1", f"duration_ms={d} 超过硬上限 {SESSION['MAX_SEC'] * 1000}"))
 
-    # I2: target_samples_16k == round(D × 16000 / 1000)
-    expect_n = target_samples_16k(m.get("duration_ms", 0))
-    if m.get("target_samples_16k") != expect_n:
-        problems.append(("I2", f"target_samples_16k={m.get('target_samples_16k')} 应为 {expect_n}"))
+    # I2: target_samples == round(D × 48000 / 1000)（交付轨与原始域同为 48k）
+    expect_n = target_samples(m.get("duration_ms", 0))
+    if m.get("target_samples") != expect_n:
+        problems.append(("I2", f"target_samples={m.get('target_samples')} 应为 {expect_n}"))
 
-    expect_ref = ref_samples_raw(m.get("duration_ms", 0))
+    expect_ref = ref_samples(m.get("duration_ms", 0))   # 参考轨 16k
     for sp in m.get("speakers", []):
         sid = sp.get("speaker_id")
         parts = sp.get("ref_parts", [])
@@ -166,6 +181,9 @@ def validate_manifest(m: dict) -> None:
         if ref_sum != expect_ref:
             problems.append(("I3", f"{sid} 参考轨采样点数之和 {ref_sum} 应为 {expect_ref}"))
         for p in parts:
+            if p.get("sample_rate") != A["LIVE_SAMPLE_RATE"]:
+                problems.append(("I3", f"{sid} part{p['part']} sample_rate="
+                                       f"{p.get('sample_rate')} 应为 {A['LIVE_SAMPLE_RATE']}"))
             if p.get("mask_length") != mask_length(p["sample_count"]):
                 problems.append(("I3", f"{sid} part{p['part']} mask_length="
                                        f"{p.get('mask_length')} 应为 {mask_length(p['sample_count'])}"))
@@ -306,15 +324,30 @@ def md5_hex(data: bytes) -> str:
 
 def load_ref_track(sp: dict, store: ObjectStore,
                    duration_ms: int) -> tuple[np.ndarray, np.ndarray]:
-    """按 manifest 拼出整场参考轨（int16 @48k）与帧级掩码。
+    """按 manifest 拼出整场参考轨与帧级掩码，返回 (int16 @48k 原始域, mask)。
 
+    - 参考轨按 16k 保存（方案 v3.1）：先在 16k 域拼接、校验，再升采样到 48k，
+      长度 == round(D×48000/1000)；掩码每 20ms 一帧（16k 域 320 采样 = 原始域 960 采样）；
     - 逐 part 校验 MD5 与采样点数（防传输损坏，§4.1 精神前移到输入侧）；
-    - part 按 t0_offset 落位，整场长度 == round(D×48000/1000)。
+    - part 按 t0_offset 落位，16k 域整场长度 == round(D×16000/1000)。
+
+    升采样后的参考轨只含 8kHz 以下内容：用于补洞的区间在交付轨中频宽受限，
+    标注 source_segments 以 source=ref 标明。
     """
-    total = ref_samples_raw(duration_ms)
+    pcm16, mask = _load_ref_live(sp, store, duration_ms)
+    from src.pipeline.resample import upsample_live_to_raw
+    pcm = upsample_live_to_raw(pcm16, raw_samples(duration_ms))
+    return pcm, mask
+
+
+def _load_ref_live(sp: dict, store: ObjectStore,
+                   duration_ms: int) -> tuple[np.ndarray, np.ndarray]:
+    """16k 域拼接参考轨（int16）与帧级掩码。"""
+    rate = A["LIVE_SAMPLE_RATE"]
+    total = ref_samples(duration_ms)
     pcm = np.zeros(total, dtype=np.int16)
     mask = np.full(mask_length(total), RECORDER["MASK_LOSS"], dtype=np.uint8)
-    frame = A["FRAME_SAMPLES_RAW"]
+    frame = A["LIVE_FRAME_SAMPLES"]
     cursor = 0
     for p in sorted(sp.get("ref_parts", []), key=lambda x: x["part"]):
         body = store.get(p["object_key"])
@@ -330,13 +363,16 @@ def load_ref_track(sp: dict, store: ObjectStore,
         if len(m) != mask_length(p["sample_count"]):
             raise ValueError(f"参考轨掩码长度不符：{p['mask_object_key']}")
         # part 首采样位置以 t0_offset_ms 换算（与写入端同一公式）
-        start = round(p["t0_offset_ms"] * A["RAW_SAMPLE_RATE"] / 1000)
+        start = round(p["t0_offset_ms"] * rate / 1000)
         end = start + len(x)
         if start != cursor or end > total:
             raise ValueError(f"参考轨 part{p['part']} 落位非法：[{start},{end})，期望起点 {cursor}")
         pcm[start:end] = x
+        # 写入端按会话全局帧网格切掩码（f0 = floor(start/320)），读取端同网格落位；
+        # part 采样数非 320 整数倍时末帧与下一 part 首帧为同一全局帧（后者覆盖）。
         f0 = start // frame
-        mask[f0:f0 + len(m)] = m
+        k = max(0, min(len(m), len(mask) - f0))
+        mask[f0:f0 + k] = m[:k]
         cursor = end
     if cursor != total:
         raise ValueError(f"参考轨总长 {cursor} 应为 {total}")

@@ -13,19 +13,34 @@ import numpy as np
 from contracts import MIX
 
 
-def mix_tracks(tracks: list[np.ndarray]) -> tuple[np.ndarray, float]:
-    """返回 (mix float32, mix_gain_db)。所有输入必须等长。"""
-    if not tracks:
-        return np.zeros(0, dtype=np.float32), 0.0
-    n = len(tracks[0])
-    if any(len(t) != n for t in tracks):
-        raise ValueError("混音成分必须等长（第一层等长门禁前置）")
-    acc = np.zeros(n, dtype=np.float32)
+_FULL_SCALE = 32767.0 / 32768.0
+
+
+def mix_tracks(tracks, scale_in: float = 1.0) -> tuple[np.ndarray, float]:
+    """返回 (mix float32, mix_gain_db)。所有输入必须等长。
+
+    tracks 可为列表或任意可迭代对象（M21 直接传 int16 分轨 + scale_in=1/32768，
+    逐轨累加，不再同时物化 N 条 float32 副本）。
+    """
+    acc = None
+    n = 0
     for t in tracks:
-        acc += np.asarray(t, dtype=np.float32)
+        t = np.asarray(t)
+        if acc is None:
+            n = len(t)
+            acc = np.zeros(n, dtype=np.float32)
+        elif len(t) != n:
+            raise ValueError("混音成分必须等长（第一层等长门禁前置）")
+        if scale_in == 1.0:
+            acc += t.astype(np.float32, copy=False)
+        else:
+            acc += t.astype(np.float32) * np.float32(scale_in)
+    if acc is None:
+        return np.zeros(0, dtype=np.float32), 0.0
     peak = float(np.max(np.abs(acc))) if n else 0.0
     gain_db = 0.0
-    if peak > 1.0:
+    # int16 正满幅 = 32767/32768：峰值达到即会饱和削波，须等比缩放
+    if peak > _FULL_SCALE:
         scale = MIX["TARGET_PEAK"] / peak
         acc *= np.float32(scale)
         gain_db = float(20 * np.log10(scale))

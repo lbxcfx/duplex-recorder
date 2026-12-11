@@ -6,12 +6,12 @@
  *           → UPLOADING（尾块宽限）→ CLOSED
  *
  * 关键约束：
- *   - T0 / T_end 取自单调时钟；D = T_end − T0；N = round(D × 16000 / 1000)
+ *   - T0 / T_end 取自单调时钟；D = T_end − T0；N = round(D × 48000 / 1000)（v3.1 交付 48k）
  *   - CLOSING 触发：手动 / 全员离开（排除 kind != standard 的录制 Bot）+ 10s 宽限 / 达 45min 硬上限
  *   - T_end 一旦冻结不得延长——延长须新建 session
  *   - T_end 用预写日志（先落 CLOSING 再收尾），避免服务崩溃导致 T_end 丢失
  */
-import { SESSION, RECORDER, targetSamples16k } from '../../../contracts/index.js';
+import { SESSION, RECORDER, targetSamples } from '../../../contracts/index.js';
 
 /** @typedef {'CREATED'|'RECORDING'|'CLOSING'|'UPLOADING'|'CLOSED'} SessionState */
 
@@ -84,6 +84,12 @@ export class Session {
     /** @type {number|null} 最后一名真人离开的单调时刻（用于 10s 宽限判定） */
     this.allLeftAtMonoMs = null;
     /**
+     * @type {number|null} 进入 UPLOADING 的单调时刻（24h 尾块超时的计时起点）。
+     * 与 tEndMonoMs 分开保存：进程重启后单调钟归零，已冻结的 T0/T_end 为保持
+     * manifest 原值不平移，但超时计时必须平移到新时钟，否则超时被推迟"旧进程运行时长"。
+     */
+    this.uploadingSinceMonoMs = null;
+    /**
      * 进离房事件时间线（方案 §3.4.3 ⑥ 判据的数据源）。
      *
      * 只记 `standard` 真人（录制 Bot 不计入人数）。之所以单独留日志而不从
@@ -113,8 +119,8 @@ export class Session {
    * 成品唯一目标采样点数 N。方案 §3.1。
    * @returns {number}
    */
-  get targetSamples16k() {
-    return targetSamples16k(this.durationMs);
+  get targetSamples() {
+    return targetSamples(this.durationMs);
   }
 
   /**
@@ -314,6 +320,7 @@ export class Session {
   /** CLOSING → UPLOADING（尾块宽限）。 */
   beginUploading() {
     this._transition(State.UPLOADING, 't_end_persisted');
+    this.uploadingSinceMonoMs = this._clock.nowMs();
   }
 
   /**
@@ -335,14 +342,14 @@ export class Session {
 
   /**
    * 导出时间轴快照（供 manifest 使用）。
-   * @returns {{t0MonoMs:number|null, tEndMonoMs:number|null, durationMs:number, targetSamples16k:number}}
+   * @returns {{t0MonoMs:number|null, tEndMonoMs:number|null, durationMs:number, targetSamples:number}}
    */
   timeline() {
     return {
       t0MonoMs: this.t0MonoMs,
       tEndMonoMs: this.tEndMonoMs,
       durationMs: this.durationMs,
-      targetSamples16k: this.targetSamples16k,
+      targetSamples: this.targetSamples,
     };
   }
 }
@@ -414,6 +421,7 @@ export class SessionOrchestrator {
       tEndMonoMs: s.tEndMonoMs,
       closeReason: s.closeReason,
       allLeftAtMonoMs: s.allLeftAtMonoMs,
+      uploadingSinceMonoMs: s.uploadingSinceMonoMs,
       presenceLog: s.presenceLog.map((e) => ({ ...e })),
       participants: [...s.participants.values()].map((p) => ({ ...p })),
       transitions: s.transitions.map((t) => ({ ...t })),
@@ -455,6 +463,9 @@ export class SessionOrchestrator {
       s.t0MonoMs = active ? shift(snap.t0MonoMs) : snap.t0MonoMs;
       s.tEndMonoMs = snap.tEndMonoMs;
       s.closeReason = snap.closeReason;
+      // 尾块超时计时一律平移到新时钟（不论 T_end 是否冻结）；旧快照无此字段时以 T_end 为起点
+      const upSince = snap.uploadingSinceMonoMs ?? (snap.state === State.UPLOADING ? snap.tEndMonoMs : null);
+      s.uploadingSinceMonoMs = upSince == null ? null : upSince + delta;
       s.allLeftAtMonoMs = active ? shift(snap.allLeftAtMonoMs ?? null) : (snap.allLeftAtMonoMs ?? null);
       s.presenceLog = (snap.presenceLog ?? []).map((e) => ({
         ...e,
@@ -509,6 +520,11 @@ export class SessionOrchestrator {
    */
   join(sessionId, identity, kind, meta) {
     const s = this.get(sessionId);
+    // 已冻结 T_end 的会议不再接纳新成员：其音频不会进入任何交付物，
+    // 却会被计入"全员元数据到齐"判定，使会议永远无法自动关房。
+    if (s.state !== State.CREATED && s.state !== State.RECORDING) {
+      throw new SessionStateError(`会议已结束（${s.state}），不能再加入`);
+    }
     if (s.onlineSpeakerCount >= SESSION.MAX_SPEAKERS && kind === 'standard') {
       throw new SessionStateError(
         `真人说话人已达上限 ${SESSION.MAX_SPEAKERS}（方案 §1.2 需求 2–15 人）`,
@@ -570,8 +586,9 @@ export class SessionOrchestrator {
     const uploadTimeoutMs = SESSION.UPLOAD_TIMEOUT_HOURS * 3_600_000;
     for (const s of this._sessions.values()) {
       // UPLOADING 24h 超时 → 自动 CLOSED('timeout')，按实际到账数据收尾（方案 §3.1）
-      if (s.state === State.UPLOADING && s.tEndMonoMs !== null
-          && now - s.tEndMonoMs >= uploadTimeoutMs) {
+      const uploadingSince = s.uploadingSinceMonoMs ?? s.tEndMonoMs;
+      if (s.state === State.UPLOADING && uploadingSince !== null
+          && now - uploadingSince >= uploadTimeoutMs) {
         this.close(s.sessionId, 'timeout');
         closed.push({ sessionId: s.sessionId, reason: 'upload-timeout' });
         continue;

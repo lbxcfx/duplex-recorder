@@ -17,14 +17,22 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from contracts import (  # noqa: E402
-    A, RECORDER, mask_length, ref_samples_raw, target_samples_16k,
+    A, RECORDER, mask_length, ref_samples, target_samples,
 )
 from src.pipeline.cli import PipelineBlocked, run  # noqa: E402
 from src.pipeline.io import FileSystemObjectStore, md5_hex  # noqa: E402
 
 SR = A["RAW_SAMPLE_RATE"]
 OUT = A["OUT_SAMPLE_RATE"]
-FRAME = A["FRAME_SAMPLES_RAW"]
+LIVE = A["LIVE_SAMPLE_RATE"]        # v3.1：参考轨按实时链路 16k 保存
+FRAME = A["FRAME_SAMPLES_RAW"]      # 20ms @48k；掩码按 20ms 帧计，帧号与采样率无关
+
+
+def to_live(x48):
+    """48k 会话域内容 → 16k 参考轨（模拟客户端抽取后上行、服务端原样录制）。"""
+    import soxr
+    y = soxr.resample(np.asarray(x48, dtype=np.float64), SR, LIVE, quality="VHQ")
+    return y[:len(x48) // (SR // LIVE)]
 rng = np.random.default_rng(2026)
 
 
@@ -52,8 +60,10 @@ def shift_with_drift(content, offset, drift_ppm, n):
     t = np.arange(n, dtype=np.float64)
     src = t + offset + drift_ppm * 1e-6 * t
     si = np.clip(np.floor(src).astype(np.int64), 0, len(content) - 2)
-    fr = src - si
-    return content[si] * (1 - fr) + content[si + 1] * fr
+    fr = np.clip(src - si, 0.0, 1.0)   # 越界处不外推（否则尾部产生满幅伪信号）
+    out = content[si] * (1 - fr) + content[si + 1] * fr
+    out[(src < 0) | (src > len(content) - 1)] = 0.0
+    return out
 
 
 def build_session(tmp_path, *, duration_sec=600, with_loss=False,
@@ -91,12 +101,15 @@ def build_session(tmp_path, *, duration_sec=600, with_loss=False,
         ok = (src >= 0) & (src < n - 1)
         si = np.clip(src.astype(np.int64), 0, n - 2)
         ref[ok] = content[si[ok]]
-        mask = np.zeros(mask_length(n), dtype=np.uint8)
+        ref = to_live(ref)
+        n_ref = len(ref)
+        assert n_ref == ref_samples(dur_ms)
+        mask = np.zeros(mask_length(n_ref), dtype=np.uint8)
         if with_loss and sid == "spk01":
             # 100–102s 网络丢包（mask=1，内容补零）
-            a, b = 100 * SR, 102 * SR
+            a, b = 100 * LIVE, 102 * LIVE
             ref[a:b] = 0
-            mask[a // FRAME:b // FRAME] = RECORDER["MASK_LOSS"]
+            mask[100 * 50:102 * 50] = RECORDER["MASK_LOSS"]
         ref_i16 = np.clip(np.round(ref), -32768, 32767).astype(np.int16)
         key = f"ref/sess/{sid}_p1.pcm"
         mkey = f"ref/sess/{sid}_p1.mask"
@@ -172,22 +185,23 @@ def build_session(tmp_path, *, duration_sec=600, with_loss=False,
             "local_chunks": chunks_meta,
             "ref_parts": [{
                 "part": 1, "object_key": key, "mask_object_key": mkey,
-                "sample_rate": SR, "sample_count": n,
-                "mask_length": mask_length(n), "t0_offset_ms": 0,
+                "sample_rate": LIVE, "sample_count": n_ref,
+                "mask_length": mask_length(n_ref), "t0_offset_ms": 0,
                 "md5": md5_hex(ref_i16.tobytes()),
             }],
         })
         truth[sid] = {"offset": offset, "drift": drift}
 
     manifest = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "session_id": "de_20261209_180000_0001",
         "topic": "tech_talk", "topic_prompt": "讨论 AI 与办公",
         "ai_topic_cards": ["卡1"], "language": "de",
         "record_time": "20261209_180000",
         "t0_mono_ms": 1000, "t_end_mono_ms": 1000 + dur_ms,
         "duration_ms": dur_ms,
-        "target_samples_16k": target_samples_16k(dur_ms),
+        "target_samples": target_samples(dur_ms),
+        "sample_rate": OUT, "ref_sample_rate": LIVE,
         "anchor_mode": "arrival",
         "speakers": speakers,
         "recorder": {"leader_identity": "__recorder__leader",
@@ -203,14 +217,17 @@ def test_e2e_clean_session(tmp_path):
     result = run(manifest, store, out)
     assert result.ok, result.problems
 
-    n = manifest["target_samples_16k"]
+    n = manifest["target_samples"]
     ann = result.annotation
     # 等长：所有分轨 + 混音 == N
     for sp in ann["speakers"]:
         assert sp["track_samples"] == n
         raw = (out / sp["track_file"]).read_bytes()
         assert len(raw) == 44 + 2 * n
+        assert int.from_bytes(raw[24:28], "little") == 48000, "v3.1：交付 48k"
     assert len((out / ann["mix_file"]).read_bytes()) == 44 + 2 * n
+    assert n == 600 * 48000
+    assert ann["ref_sample_rate"] == LIVE
     # 对齐：估计偏移/漂移命中注入真值（容差 2 采样 / 2ppm）
     for sp in ann["speakers"]:
         al = sp["alignment"]
@@ -218,12 +235,10 @@ def test_e2e_clean_session(tmp_path):
         t = truth[sp["speaker_id"]]
         assert abs(al["drift_ppm"] - t["drift"]) < 2.0, (sp["speaker_id"], al)
         assert al["drift_compensated"] is True
-    # 偏置公式（N1）：arrival → 回应方 rtt_B
-    for ev in ann["interactions"]:
-        if ev["type"] == "response_delay":
-            responder = ev["speaker_id"]
-            expect = 40.0 if responder == "spk01" else 200.0
-            assert ev["est_network_bias_ms"] == expect
+    # 流水线不跑 VAD：不产出净语音/交互统计（需要时离线另行统计）
+    assert "interactions" not in ann
+    for sp in ann["speakers"]:
+        assert "speech_duration_sec" not in sp and "is_valid_speaker" not in sp
     # 闭麦区为数字静音：spk01 240–300s
     from src.pipeline.io import read_wav16
     x, _ = read_wav16(out / ann["speakers"][0]["track_file"])
@@ -232,11 +247,15 @@ def test_e2e_clean_session(tmp_path):
     # QA 汇总
     assert ann["qa"]["equal_length"] is True
     assert ann["qa"]["speaker_count"] == 2
-    assert ann["qa"]["valid_speaker_count"] == 2
+    assert "valid_speaker_count" not in ann["qa"]
+    assert ann["qa"]["skipped_speaker_count"] == 0
     assert ann["qa"]["mix_clipping_samples"] == 0
     assert ann["qa"]["crosstalk_db"] < -25
     # 映射表无 PII
-    text = (out / "path_mapping.json").read_text(encoding="utf-8")
+    # 每场一份映射表（多场共用交付目录互不覆盖）
+    text = (out / "path_mapping" / f"{manifest['session_id']}.json").read_text(encoding="utf-8")
+    # 交付目录无临时残留
+    assert not any(p.name.startswith(".staging_") for p in out.iterdir())
     assert "nickname" not in text and "gender" not in text
 
 
@@ -292,7 +311,7 @@ def test_e2e_short_session_blocks(tmp_path):
 def test_e2e_manifest_invariant_rejected(tmp_path):
     """manifest 不变量违反 → 拒绝运行（不产出任何文件）。"""
     store, manifest, _ = build_session(tmp_path)
-    manifest["target_samples_16k"] += 1
+    manifest["target_samples"] += 1
     from src.pipeline.io import ManifestInvariantError
     with pytest.raises(ManifestInvariantError):
         run(manifest, store, tmp_path / "d")
@@ -313,7 +332,7 @@ def test_e2e_cli_exit_codes(tmp_path):
     assert json.loads(proc.stdout)["ok"] is True
     manifest["duration_ms"] = 240_000
     manifest["t_end_mono_ms"] = manifest["t0_mono_ms"] + 240_000
-    manifest["target_samples_16k"] = target_samples_16k(240_000)
+    manifest["target_samples"] = target_samples(240_000)
     # 同步裁剪 ref/segments 使 manifest 合法但过短
     store2, manifest2, _ = build_session(tmp_path / "short", duration_sec=240)
     mpath2 = tmp_path / "m2.json"
@@ -325,3 +344,102 @@ def test_e2e_cli_exit_codes(tmp_path):
         cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
     assert proc2.returncode == 2
     assert json.loads(proc2.stdout)["blocked_stage"] == "layer3"
+
+
+def test_e2e_peak_memory_bounded(tmp_path):
+    """内存回归：峰值与说话人数近似无关（逐人流式处理，不再常驻 N×整场 48k 数组）。
+
+    10 分钟双人会话旧实现 tracemalloc 峰值 ≈ 3.2GB，新实现 ≈ 0.6GB。此处用 300s
+    （最短有效会话）断言：峰值 < 单人整场 48k 数据量 × 常数，远低于旧实现量级。
+    """
+    import tracemalloc
+    store, manifest, _ = build_session(tmp_path, duration_sec=300)
+    tracemalloc.start()
+    try:
+        result = run(manifest, store, tmp_path / "d")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result.ok, result.problems
+    raw_bytes = 300 * SR * 2          # 单人整场 48k int16 字节数（28.8MB）
+    # 旧实现 ≈ 55×raw（每人常驻 ref+raw_local+VAD + float64 全长贴回临时量…）；
+    # 新实现实测 ≈ 10×raw（逐人流式）。阈值留余量，防止回退到旧的内存形态。
+    assert peak < 16 * raw_bytes, f"peak={peak / 1e6:.0f}MB"
+
+
+def test_e2e_two_sessions_share_out_dir(tmp_path):
+    """多场共用交付目录：映射表按 session 分文件，互不覆盖；无临时残留。"""
+    out = tmp_path / "delivery"
+    store1, m1, _ = build_session(tmp_path / "s1", duration_sec=360)
+    store2, m2, _ = build_session(tmp_path / "s2", duration_sec=360)
+    m2 = dict(m2, session_id="de_20261209_190000_0002", topic="技术分享")
+    assert run(m1, store1, out).ok
+    r2 = run(m2, store2, out)
+    assert r2.ok
+    assert (out / "path_mapping" / f"{m1['session_id']}.json").is_file()
+    assert (out / "path_mapping" / f"{m2['session_id']}.json").is_file()
+    assert any("技术分享" in p for p in r2.files.values())
+    assert not any(p.name.startswith(".staging_") for p in out.iterdir())
+
+
+def test_e2e_failure_leaves_no_partial_delivery(tmp_path, monkeypatch):
+    """任何阶段异常（非硬门禁）都不留半套交付物。"""
+    import src.pipeline.cli as cli
+    store, manifest, _ = build_session(tmp_path, duration_sec=360)
+
+    def boom(*a, **k):
+        raise RuntimeError("annotation 写入阶段故障")
+    monkeypatch.setattr(cli, "path_mapping", boom)
+    out = tmp_path / "d"
+    with pytest.raises(RuntimeError):
+        cli.run(manifest, store, out)
+    leftovers = [p for p in out.rglob("*") if p.is_file()]
+    assert leftovers == [], leftovers
+    assert not any(p.name.startswith(".staging_") for p in out.iterdir())
+
+
+def test_e2e_capture_gap_healed_and_resampled_capture_flagged(tmp_path):
+    """capture_gap_events：本地补零区间按缺失处理 → 参考轨热备补齐并计入 healed；
+    capture_sample_rate_hz ≠ 48000：标注 capture_resampled，不硬失败。"""
+    store, manifest, _ = build_session(tmp_path, duration_sec=360)
+    sp1 = next(s for s in manifest["speakers"] if s["speaker_id"] == "spk01")
+    gap_start = 100 * SR
+    sp1["capture_gap_events"] = [{"audio_sample_index": gap_start, "wall_ms": 0,
+                                  "duration_ms": 5000, "reason": "suspended"}]
+    sp1["capture_sample_rate_hz"] = 44100
+    # 会中更换麦克风：时刻进标注与 qa，设备名（可能含个人信息）不进交付物
+    sp1["mic_device_label"] = "张三的 AirPods"
+    sp1["device_switch_events"] = [{"audio_sample_index": 200 * SR, "wall_ms": 0,
+                                    "from_label": "张三的 AirPods", "to_label": "USB Mic",
+                                    "reason": "user"}]
+    result = run(manifest, store, tmp_path / "d")
+    assert result.ok, result.problems
+    ann = result.annotation
+    a1 = next(s for s in ann["speakers"] if s["speaker_id"] == "spk01")
+    assert a1["healed_by_ref_sec"] == pytest.approx(5.0, abs=0.05)
+    assert a1["capture_gap_sec"] == pytest.approx(5.0, abs=1e-3)
+    assert a1["capture_resampled"] is True and a1["capture_sample_rate_hz"] == 44100
+    assert ann["qa"]["capture_resampled"] is True
+    assert ann["qa"]["capture_resampled_speakers"] == ["spk01"]
+    assert a1["device_switch_sec"] == [200.0]
+    assert ann["qa"]["device_switched_speakers"] == ["spk01"]
+    assert any("会中更换麦克风 1 次" in w for w in result.warnings)
+    import json as _json
+    assert "张三" not in _json.dumps(ann, ensure_ascii=False), "设备名不得进入交付标注"
+    assert any(s["source"] == "ref" and 99.9 < s["start"] < 100.1
+               for s in a1["source_segments"])
+    # 中断区不是数字静音：已由参考轨补齐
+    from src.pipeline.io import read_wav16
+    x, _ = read_wav16(tmp_path / "d" / a1["track_file"])
+    assert np.count_nonzero(x[101 * OUT:104 * OUT]) > OUT
+
+
+def test_e2e_same_person_multiple_speaker_ids(tmp_path):
+    """同一人多次入会 → 多个 speaker_id（时间不重叠）：按人归并计数。"""
+    store, manifest, _ = build_session(tmp_path, duration_sec=360)
+    for sp in manifest["speakers"]:
+        sp["person_id"] = "person-A"        # 两个 speaker_id 归同一人
+    result = run(manifest, store, tmp_path / "d")
+    assert result.ok, result.problems
+    qa = result.annotation["qa"]
+    assert qa["speaker_count"] == 2 and qa["person_count"] == 1

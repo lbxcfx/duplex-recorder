@@ -294,9 +294,10 @@ test('HTTP 门户：未登录访问业务接口 → 401；登录后可建房', a
     // 会议快照 participants 含展示名字段（入会后）
     await http(url, '/api/session/s1/join', {
       method: 'POST', token,
-      body: { identity: 'u_usr_000001', kind: 'standard', meta: { speakerId: 'spk_000001', displayName: '张三' } },
+      body: { identity: 'u_usr_000001', kind: 'standard', meta: { speakerId: 'spk_000001_d1', displayName: '张三' } },
     });
-    const snap = await http(url, '/api/session/s1');
+    assert.equal((await http(url, '/api/session/s1')).status, 401);   // 快照也须登录
+    const snap = await http(url, '/api/session/s1', { token });
     assert.equal(snap.body.participants[0].display_name, '张三');
   } finally {
     await api.close();

@@ -20,12 +20,12 @@ import { InMemoryObjectStore, md5Hex } from '../../src/server/upload/store.js';
 import { RecorderRegistry } from '../../src/server/recorder/recorder.js';
 import { assertManifestInvariants } from '../../src/server/manifest/builder.js';
 import {
-  A, RECORDER, SESSION, refSamplesRaw, targetSamples16k, maskLength,
+  A, RECORDER, SESSION, refSamples, targetSamples, maskLength,
 } from '../../contracts/index.js';
 
-const FRAME = A.FRAME_SAMPLES_RAW;
+const FRAME = A.LIVE_FRAME_SAMPLES;   // v3.1 实时链路 / 参考轨 16k
 const DURATION_MS = 2000;
-const TOTAL_REF = refSamplesRaw(DURATION_MS);        // 96,000
+const TOTAL_REF = refSamples(DURATION_MS);        // 32,000（参考轨 16k）
 
 // ───────────────────────── 脚手架 ─────────────────────────
 
@@ -139,7 +139,7 @@ async function loadRefTrack(store, parts, totalSamples = TOTAL_REF) {
   const pcmOut = new Int16Array(totalSamples);
   const maskOut = new Uint8Array(maskLength(totalSamples));
   for (const p of parts) {
-    const start = Math.round((p.t0_offset_ms * A.RAW_SAMPLE_RATE) / 1000);
+    const start = Math.round((p.t0_offset_ms * A.LIVE_SAMPLE_RATE) / 1000);
     const buf = await store.get(p.object_key);
     assert.equal(buf.length, p.sample_count * 2, `${p.object_key} 字节数必须 = 采样点数 × 2`);
     const view = new Int16Array(buf.buffer, buf.byteOffset, p.sample_count);
@@ -222,7 +222,7 @@ test('E2E：双说话人会话产出满足六条不变量的 manifest', async ()
     const ended = await post(url, '/api/session/de_20261209_180000_0001/end', { reason: 'manual' });
     const endBody = await ended.json();
     assert.equal(endBody.duration_ms, DURATION_MS);
-    assert.equal(endBody.target_samples_16k, targetSamples16k(DURATION_MS));
+    assert.equal(endBody.target_samples, targetSamples(DURATION_MS));
 
     // ── 7. 上报说话人元数据 ──
     const m1 = await put(url, '/api/session/de_20261209_180000_0001/speaker/spk01/meta', {
@@ -275,7 +275,7 @@ test('E2E：双说话人会话产出满足六条不变量的 manifest', async ()
     assert.equal(assertManifestInvariants(manifest), true, '六条不变量必须全部通过');
     assert.equal(manifest.session_id, 'de_20261209_180000_0001');
     assert.equal(manifest.duration_ms, DURATION_MS);
-    assert.equal(manifest.target_samples_16k, targetSamples16k(DURATION_MS));
+    assert.equal(manifest.target_samples, targetSamples(DURATION_MS));
     assert.equal(manifest.anchor_mode, 'arrival');
     assert.equal(manifest.speakers.length, 2);
     assert.deepEqual(manifest.speakers.map((s) => s.speaker_id), ['spk01', 'spk02']);
@@ -393,7 +393,7 @@ test('E2E：主备切换在参考轨掩码中留下 recorder_gap', async () => {
 
     await uploadChunk(url, {
       sessionId: 's3', speakerId: 'spk01', segmentId: 1, chunkIndex: 0,
-      firstSampleIndex: 0, samples: TOTAL_REF, fill: 3,
+      firstSampleIndex: 0, samples: targetSamples(DURATION_MS), fill: 3,
     });
     clock.advance(DURATION_MS - 90 * A.FRAME_MS);
     await post(url, '/api/session/s3/end', { reason: 'manual' });
@@ -401,7 +401,7 @@ test('E2E：主备切换在参考轨掩码中留下 recorder_gap', async () => {
       identity: 'u1',
       joined_at_mono_ms: 0,
       recording_segments: [{
-        segment_id: 1, audio_sample_index_start: 0, audio_sample_index_end: TOTAL_REF,
+        segment_id: 1, audio_sample_index_start: 0, audio_sample_index_end: targetSamples(DURATION_MS),
       }],
     });
     await post(url, '/api/session/s3/close');

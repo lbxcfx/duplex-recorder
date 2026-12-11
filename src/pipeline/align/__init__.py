@@ -42,13 +42,17 @@ class AlignResult:
         return self.offset_samples + self.drift_ppm * 1e-6 * t_sample
 
 
-def _clean_windows(vad: np.ndarray, mask_samples: np.ndarray,
+def _clean_windows(vad: np.ndarray | None, mask_samples: np.ndarray,
                    min_len: int, max_len: int) -> list[tuple[int, int]]:
-    """VAD=1 且 mask==0 的连续区间 → 自适应窗口 [start, end)。
+    """mask==0（且给定 vad 时 VAD=1）的连续区间 → 自适应窗口 [start, end)。
 
     长区间切成 ≤ max_len 的窗口；不足 min_len 的丢弃。
+    vad=None（流水线默认，不跑 VAD）：只按参考轨无丢包选窗；静音/纯噪声窗口
+    由 xcorr_offset 的零能量检查与 PSR 门限剔除，Huber 回归再抗离群。
     """
-    clean = np.asarray(vad, dtype=bool) & (np.asarray(mask_samples) == 0)
+    clean = np.asarray(mask_samples) == 0
+    if vad is not None:
+        clean = clean & np.asarray(vad, dtype=bool)
     if len(clean) == 0:
         return []
     d = np.diff(clean.astype(np.int8))
@@ -106,6 +110,9 @@ def xcorr_offset(local: np.ndarray, ref_win: np.ndarray,
     peak = float(ncc[k])
     if peak <= 0:
         return None
+    if center is not None and (k == k_lo or k == k_hi):
+        # 峰贴在搜索边界：真峰在搜索范围之外（或根本不存在），结果不可信
+        return None
     excl = max(2, A["FRAME_SAMPLES_RAW"] // 48)  # 主峰邻域 ±~20 采样
     side = np.concatenate([seg[:max(0, k - k_lo - excl)],
                            seg[min(len(seg), k - k_lo + excl + 1):]])
@@ -152,7 +159,7 @@ def _huber_regression(ts: np.ndarray, offsets: np.ndarray,
 
 
 def estimate(local: np.ndarray, ref: np.ndarray, mask: np.ndarray,
-             vad: np.ndarray, sr: int,
+             vad: np.ndarray | None, sr: int,
              search_radius_ms: float | None = None) -> AlignResult:
     """Δ2 对齐估计主入口。
 
@@ -160,7 +167,7 @@ def estimate(local: np.ndarray, ref: np.ndarray, mask: np.ndarray,
       local：本地轨（开麦段拼接后的原始域 PCM，位置 = 原始域索引 − 段起点）
       ref：  整场参考轨（原始域，位置 = 会话采样位置）
       mask： 参考轨帧级 loss_mask（uint8）
-      vad：  参考轨逐采样语音掩码（用参考轨 VAD 定位干净窗）
+      vad：  参考轨逐采样语音掩码（可选；None = 仅按 mask==0 选窗）
       sr：   原始采样率（48000）
 
     注意：local 的位置基准由调用方保证——本函数假设 local[i] 对应
@@ -178,9 +185,10 @@ def estimate(local: np.ndarray, ref: np.ndarray, mask: np.ndarray,
 
     pts: list[tuple[float, float]] = []
     for s, e in windows:
-        lo = max(0, s - radius)
-        hi = min(len(local), e + radius)
-        if hi - lo < e - s:
+        lo = s - radius
+        hi = e + radius
+        if lo < 0 or hi > len(local):
+            # 搜索范围被本地轨边界截断：真匹配可能落在轨外，互相关会锁定伪峰
             continue
         res = xcorr_offset(local[lo:hi], ref[s:e], radius, center=s - lo)
         if res is None:
@@ -197,7 +205,7 @@ def estimate(local: np.ndarray, ref: np.ndarray, mask: np.ndarray,
 
 
 def estimate_segment(local_seg: np.ndarray, seg_start: int,
-                     ref: np.ndarray, mask: np.ndarray, vad: np.ndarray,
+                     ref: np.ndarray, mask: np.ndarray, vad: np.ndarray | None,
                      sr: int, search_radius_ms: float | None = None) -> AlignResult:
     """对一个开麦段做对齐（M21 实际使用的入口）。
 
@@ -205,26 +213,41 @@ def estimate_segment(local_seg: np.ndarray, seg_start: int,
     返回的 offset_samples 以**会话原始域**为基准：
       ref 位置 t 的内容 = local_seg 位置 t − seg_start − offset(t)。
     """
-    from src.pipeline.io import expand_mask
-    mask_samples = expand_mask(mask, len(ref))
     min_len = int(ALIGN["WINDOW_MIN_MS"] * sr / 1000)
     max_len = int(ALIGN["WINDOW_MAX_MS"] * sr / 1000)
     radius = int((search_radius_ms if search_radius_ms is not None
                   else ALIGN["E_ARRIVAL_UPPER_BOUND_MS"] * 4) * sr / 1000)
     seg_end = seg_start + len(local_seg)
-    # 只取落在本段内的干净窗
-    vad_seg = np.zeros(len(ref), dtype=bool)
+    # 只在本段覆盖的参考轨区间上找干净窗：掩码/VAD 均按段切片展开，
+    # 避免每段重建一次整场采样级掩码（45min 时每段 ~130MB）。
     lo_v, hi_v = max(0, seg_start), min(len(ref), seg_end)
-    vad_seg[lo_v:hi_v] = vad[lo_v:hi_v]
-    windows = _clean_windows(vad_seg, mask_samples, min_len, max_len)
+    if hi_v <= lo_v:
+        return AlignResult()
+    frame = A["FRAME_SAMPLES_RAW"]
+    mask_arr = np.asarray(mask)
+    mask_slice = np.full(hi_v - lo_v, 1, dtype=np.uint8)   # 掩码缺失处视为不可用
+    f0 = lo_v // frame
+    f1 = min(len(mask_arr), (hi_v + frame - 1) // frame)
+    if f1 > f0:
+        expanded = np.repeat(mask_arr[f0:f1], frame)
+        off = lo_v - f0 * frame
+        m = min(len(mask_slice), len(expanded) - off)
+        if m > 0:
+            mask_slice[:m] = expanded[off:off + m]
+    windows = [(s + lo_v, e + lo_v) for s, e in
+               _clean_windows(None if vad is None else np.asarray(vad[lo_v:hi_v], dtype=bool),
+                              mask_slice, min_len, max_len)]
 
     pts: list[tuple[float, float]] = []
     for s, e in windows:
         if s < seg_start or e > seg_end:
             continue
-        lo = max(0, s - seg_start - radius)
-        hi = min(len(local_seg), e - seg_start + radius)
-        if hi - lo < e - s:
+        lo = s - seg_start - radius
+        hi = e - seg_start + radius
+        if lo < 0 or hi > len(local_seg):
+            # 窗口距段边界不足一个搜索半径：真匹配位置可能在段外（offset 方向），
+            # 被截断的搜索区只会锁定伪峰（实测出现 −5781 vs 真值 1928 的离群点，
+            # 拖垮整段回归）。此类窗口直接跳过——段边界 ±200ms 本就是禁区（§4.2）。
             continue
         res = xcorr_offset(local_seg[lo:hi], ref[s:e], radius,
                            center=s - seg_start - lo)

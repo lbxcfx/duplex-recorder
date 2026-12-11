@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from contracts import (  # noqa: E402
     A, ALIGN, CAPTURE, CHUNK, CONSTANTS, HEAL, MIX, MUTE, QC, RECORDER, RESAMPLE,
-    SESSION, assert_constants_consistent, mask_length, ref_samples_raw, target_samples_16k,
+    SESSION, assert_constants_consistent, mask_length, ref_samples, target_samples,
 )
 
 
@@ -81,18 +81,22 @@ def test_align_and_qc_thresholds():
 
 
 def test_derived_quantities():
-    assert target_samples_16k(2_700_000) == 43_200_000
-    assert ref_samples_raw(2_700_000) == 129_600_000
-    assert mask_length(960) == 1
-    assert mask_length(961) == 2
-    assert mask_length(129_600_000) == 135_000
-    assert target_samples_16k(1_203_400) == 19_254_400
+    # 方案 v3.1：交付 48k；参考轨 / 实时链路 16k；mask 每 20ms 一帧（16k 域 320 采样）
+    assert A["OUT_SAMPLE_RATE"] == 48_000
+    assert A["LIVE_SAMPLE_RATE"] == 16_000
+    assert target_samples(2_700_000) == 129_600_000
+    assert ref_samples(2_700_000) == 43_200_000
+    assert mask_length(320) == 1
+    assert mask_length(321) == 2
+    assert mask_length(43_200_000) == 135_000
+    assert target_samples(1_203_400) == 57_763_200
+    assert ref_samples(1_203_400) == 19_254_400
 
 
 def test_chunk_arithmetic():
     assert CHUNK["SAMPLES_RAW"] == 1_440_000
     assert CHUNK["BYTES"] == 2_880_000
-    assert A["OUT_BYTES_PER_HOUR"] == 115_200_000
+    assert A["OUT_BYTES_PER_HOUR"] == 345_600_000
 
 
 def test_cross_language_consistency():

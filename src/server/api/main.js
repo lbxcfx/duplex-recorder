@@ -36,7 +36,20 @@ const storeRoot = resolve(process.env.STORE_ROOT ?? './data');
 const clock = new SystemMonotonicClock();
 const store = new FileSystemObjectStore(storeRoot);
 const uploads = new ChunkUploadService({ store });
-const recorders = new RecorderRegistry({ store, clock });
+// 参考轨旧页落盘：每人常驻内存 ≤ 2 页（≈5.8MB），多会议并发不再随时长线性涨内存
+const recorders = new RecorderRegistry({ store, clock, spoolRoot: join(storeRoot, 'spool') });
+
+// 运维口令（manifest / 关房 / QA / 报表）与录制 Bot 接入口令；未配置时仅允许本机访问
+const adminToken = process.env.ADMIN_TOKEN || null;
+const recorderToken = process.env.RECORDER_TOKEN || null;
+
+// 兜底：任何漏网异常都记录而不是静默崩溃（状态已由 WAL 落盘，进程管理器负责拉起）
+process.on('unhandledRejection', (e) => console.error('[duplex-recorder] 未处理的 Promise 拒绝', e));
+process.on('uncaughtException', (e) => {
+  console.error('[duplex-recorder] 未捕获异常，进程退出由守护进程拉起', e);
+  try { persistSessions(); persistSpeakerMeta(); } catch { /* 尽力而为 */ }
+  process.exit(1);
+});
 
 // ── 会话预写日志（方案 §3.1：先落 CLOSING 再收尾；重启后恢复状态机） ──
 const walPath = join(storeRoot, 'sessions.wal.json');
@@ -152,7 +165,9 @@ try {
   if (n > 0) console.log(`[duplex-recorder] 已恢复 ${n} 场预定会议`);
 } catch { /* 首次启动无日志 */ }
 
-const transport = new LocalWebSocketTransport({ orchestrator, recorders, clock, auth });
+const transport = new LocalWebSocketTransport({
+  orchestrator, recorders, clock, auth, recorderToken,
+});
 
 // 浏览器直接加载 ESM 源码（无打包）：页面 + 客户端模块 + 契约常量
 const staticFiles = new StaticFileService([
@@ -165,10 +180,17 @@ const staticFiles = new StaticFileService([
 const restored = await uploads.rehydrate();
 if (restored > 0) console.log(`[duplex-recorder] 已从对象存储恢复 ${restored} 个分片索引`);
 
+// 已落盘参考轨索引（.done.json）与报表数据源：重启后 manifest / 报表可直接产出
+const refRestored = await recorders.rehydrate();
+if (refRestored > 0) console.log(`[duplex-recorder] 已恢复 ${refRestored} 条参考轨索引`);
+
 const api = createApiServer({
   orchestrator, uploads, recorders, transport, staticFiles, speakerMeta,
-  auth, meetings,
+  auth, meetings, adminToken, store,
 });
+const reportsRestored = await api.rehydrateReports();
+if (reportsRestored > 0) console.log(`[duplex-recorder] 已恢复 ${reportsRestored} 份 manifest（报表数据源）`);
+if (!adminToken) console.log('[duplex-recorder] 未设置 ADMIN_TOKEN：运维接口仅允许本机访问');
 
 const { url } = await api.listen(port, host);
 console.log(`[duplex-recorder] HTTP 服务已启动：${url}`);
@@ -177,7 +199,10 @@ console.log(`[duplex-recorder] 对象存储根目录：${storeRoot}`);
 // ── HTTPS 入口：手机浏览器（局域网 IP 非安全上下文，麦克风 API 需 HTTPS） ──
 if (httpsPort > 0) {
   try {
-    const tls = ensureDevCert();   // SAN 已覆盖当前局域网 IP 时直接复用
+    // 正式部署：TLS_CERT / TLS_KEY 指向正式证书；未配置时退回自签开发证书
+    const tls = process.env.TLS_CERT && process.env.TLS_KEY
+      ? { cert: readFileSync(process.env.TLS_CERT), key: readFileSync(process.env.TLS_KEY) }
+      : ensureDevCert();   // SAN 已覆盖当前局域网 IP 时直接复用
     const tlsInfo = await api.listenTls(httpsPort, host, tls);
     console.log(`[duplex-recorder] HTTPS 服务已启动：${tlsInfo.url}`);
     for (const ip of localIPv4s()) {

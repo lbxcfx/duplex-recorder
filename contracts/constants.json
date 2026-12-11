@@ -2,18 +2,22 @@
   "_meta": {
     "description": "唯一真相源：所有模块必须从此文件加载常量，禁止在代码中硬编码。",
     "baseline": "docs/product-spec-v3.0.md",
-    "schema_version": "1.0"
+    "schema_version": "2.0",
+    "revision": "v3.1（2026-12-11）：交付 48kHz（与采集同率，不再降采样）；会中实时语音上下行 16kHz（省流量）；参考轨按 16kHz 原样保存"
   },
 
   "AUDIO": {
+    "_comment": "RAW = 本地采集/分片/交付（48k）；LIVE = 会中实时上下行与服务端参考轨（16k）。",
     "RAW_SAMPLE_RATE": 48000,
-    "OUT_SAMPLE_RATE": 16000,
+    "OUT_SAMPLE_RATE": 48000,
+    "LIVE_SAMPLE_RATE": 16000,
     "OUT_BITS": 16,
     "OUT_CHANNELS": 1,
     "FRAME_MS": 20,
     "FRAME_SAMPLES_RAW": 960,
+    "LIVE_FRAME_SAMPLES": 320,
     "BYTES_PER_SAMPLE": 2,
-    "OUT_BYTES_PER_HOUR": 115200000
+    "OUT_BYTES_PER_HOUR": 345600000
   },
 
   "CHUNK": {
@@ -73,7 +77,7 @@
     "MASK_LOSS": 1,
     "MASK_PLC": 2,
     "MASK_RECORDER_GAP": 3,
-    "MAX_SAMPLES_PER_PART": 14400000,
+    "MAX_SAMPLES_PER_PART": 4800000,
     "MAX_SEQ_GAP_FRAMES": 300
   },
 
@@ -101,6 +105,7 @@
   },
 
   "RESAMPLE": {
+    "_comment": "仅用于参考轨 16k→48k 升采样（流水线补洞/对齐）；交付轨与采集同为 48k，不重采样。",
     "CUTOFF_HZ": 7400,
     "STOPBAND_DB": 80,
     "QUALITY": "VHQ"

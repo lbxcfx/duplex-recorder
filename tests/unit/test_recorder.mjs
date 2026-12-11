@@ -10,9 +10,9 @@ import {
 } from '../../src/server/recorder/recorder.js';
 import { InMemoryObjectStore } from '../../src/server/upload/store.js';
 import { FakeClock } from '../../src/server/orchestrator/clock.js';
-import { A, RECORDER, SESSION, refSamplesRaw, maskLength } from '../../contracts/index.js';
+import { A, RECORDER, SESSION, refSamples, maskLength } from '../../contracts/index.js';
 
-const FRAME = A.FRAME_SAMPLES_RAW;
+const FRAME = A.LIVE_FRAME_SAMPLES;   // v3.1 实时链路 / 参考轨 16k
 
 /** 构造一帧。 */
 const mkFrame = (over = {}) => ({
@@ -29,7 +29,7 @@ const newRecorder = (over = {}) => {
   const clock = new FakeClock(0);
   const store = new InMemoryObjectStore();
   const rec = new ReferenceRecorder({
-    sessionId: 's1', speakerId: 'spk01', sampleRate: 48000,
+    sessionId: 's1', speakerId: 'spk01', sampleRate: A.LIVE_SAMPLE_RATE,
     store, clock, t0MonoMs: 0, ...over,
   });
   return { rec, clock, store };
@@ -104,16 +104,16 @@ test('PagedInt16.sliceRange 与 toArray 结果一致', () => {
 
 test('§3.3.2 首帧按到达时刻锚定，后续按 RTP 增量定位（不按到达时刻）', () => {
   const { rec } = newRecorder();
-  // 首帧到达于 100ms → 锚点 = 100ms × 48 = 4800 采样
+  // 首帧到达于 100ms → 锚点 = 100ms × 16 = 1600 采样（16k）
   const f0 = mkFrame({ seq: 0, rtpTs: 1000, arrivalMonoMs: 100 });
   const r0 = rec.write(f0);
-  assert.equal(r0.placed, 4800);
+  assert.equal(r0.placed, 1600);
   assert.equal(r0.skipped, false);
 
   // 第二帧：到达时刻抖动到 300ms（远晚于应有的 120ms），但 RTP 只前进 1 帧
   const f1 = mkFrame({ seq: 1, rtpTs: 1000 + FRAME, arrivalMonoMs: 300 });
   const r1 = rec.write(f1);
-  assert.equal(r1.placed, 4800 + FRAME, '位置必须由 RTP 增量决定，不受到达抖动影响');
+  assert.equal(r1.placed, 1600 + FRAME, '位置必须由 RTP 增量决定，不受到达抖动影响');
 });
 
 test('§3.3.2 到达时刻剧烈抖动不产生重复帧或丢帧', () => {
@@ -198,7 +198,7 @@ test('§3.3.2 PLC 帧标 MASK_PLC', async () => {
   assert.equal(rec.plcFrames, 1);
 });
 
-test('§3.3.2 掩码长度 = ceil(sampleCount / 960)', async () => {
+test('§3.3.2 掩码长度 = ceil(sampleCount / 320)', async () => {
   const { rec } = newRecorder();
   rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));
   const meta = await rec.finalizePart({ partStartSample: 0, partEndSample: FRAME + 1 });
@@ -221,7 +221,7 @@ test('§3.3.2 未被任何帧覆盖的区间默认标 MASK_LOSS', async () => {
 
 test('§3.3.1 switchover：空窗标 MASK_RECORDER_GAP', async () => {
   const { rec, clock, store } = newRecorder();
-  rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));   // 占据 [0, 960)
+  rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));   // 占据 [0, 320)
   clock.advance(100);                     // 100ms 后切换
   const sw = rec.switchover({ leaderIdentity: '__recorder__leader' });
   assert.equal(sw.fromPart, 1);
@@ -229,7 +229,7 @@ test('§3.3.1 switchover：空窗标 MASK_RECORDER_GAP', async () => {
   assert.ok(sw.gapSamples > 0);
   assert.equal(rec.partNo, 2);
 
-  // Standby 接管的第一个新帧落在 rtpTs=2880 → 位置 2880
+  // Standby 接管的第一个新帧落在 rtpTs=960 → 位置 960
   rec.write(mkFrame({ seq: 3, rtpTs: FRAME * 3, arrivalMonoMs: 120 }));
   const meta = await rec.finalizePart({ partStartSample: 0, partEndSample: FRAME * 8 });
   const mask = new Uint8Array(await store.get(meta.mask_object_key));
@@ -292,20 +292,20 @@ test('§3.3.1 finalize 后拒绝写入与切换', async () => {
 
 test('§2.2 finalizePart：区间裁剪 + 补零，长度严格等于区间长度', async () => {
   const { rec, store } = newRecorder();
-  // 写入 3 帧，落在 [4800, 4800+3*FRAME)
+  // 写入 3 帧，落在 [1600, 1600+3*FRAME)
   let rtp = 0;
   for (let i = 0; i < 3; i += 1) {
     rec.write(mkFrame({ seq: i, rtpTs: rtp, arrivalMonoMs: 100 }));
     rtp += FRAME;
   }
-  const partLen = refSamplesRaw(1000);    // 1 秒 = 48000
+  const partLen = refSamples(1000);    // 1 秒 = 16000（参考轨 16k）
   const meta = await rec.finalizePart({ partStartSample: 0, partEndSample: partLen });
   assert.equal(meta.sample_count, partLen);
   assert.equal(meta.mask_length, maskLength(partLen));
   const buf = await store.get(meta.object_key);
   assert.equal(buf.length, partLen * 2, '字节数 = 采样点数 × 2');
   const view = new Int16Array(buf.buffer, buf.byteOffset, partLen);
-  assert.equal(view[4800], 1000, '已写内容保留');
+  assert.equal(view[1600], 1000, '已写内容保留');
   assert.equal(view[0], 0, '区间前部补零');
   assert.equal(view[partLen - 1], 0, '区间后部补零');
 });
@@ -321,7 +321,7 @@ test('§2.2 finalizePart：非法区间被拒绝', async () => {
 test('§2.2 finalizeAll：45 分钟会话按 MAX_SAMPLES_PER_PART 切分', async () => {
   const { rec, store } = newRecorder();
   rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));
-  const total = refSamplesRaw(SESSION.MAX_SEC * 1000);      // 129,600,000 采样
+  const total = refSamples(SESSION.MAX_SEC * 1000);      // 43,200,000 采样（16k）
   const parts = await rec.finalizeAll({ totalSamples: total });
 
   const expectCount = Math.ceil(total / RECORDER.MAX_SAMPLES_PER_PART);
@@ -338,7 +338,7 @@ test('§2.2 finalizeAll：45 分钟会话按 MAX_SAMPLES_PER_PART 切分', async
     assert.equal(p.object_key, `ref/s1/spk01_p${1 + i}.pcm`);
     assert.equal(p.mask_object_key, `ref/s1/spk01_p${1 + i}.mask`);
     assert.equal(p.mask_length, maskLength(p.sample_count));
-    assert.equal(p.t0_offset_ms, Math.round((cursor * 1000) / 48000), 't0_offset_ms 按累积起点换算');
+    assert.equal(p.t0_offset_ms, Math.round((cursor * 1000) / A.LIVE_SAMPLE_RATE), 't0_offset_ms 按累积起点换算');
     cursor += p.sample_count;
     assert.equal(await store.has(p.object_key), true);
     assert.equal(await store.has(p.mask_object_key), true);
@@ -411,8 +411,8 @@ test('§2.2 finalizeAll：二次调用与非法 totalSamples 被拒绝', async (
 test('§2.2 finalizePart：t0_offset_ms 按起始采样换算', async () => {
   const { rec } = newRecorder();
   rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));
-  const meta = await rec.finalizePart({ partStartSample: 48000, partEndSample: 96000 });
-  assert.equal(meta.t0_offset_ms, 1000, '48000 采样 @48k = 1000ms');
+  const meta = await rec.finalizePart({ partStartSample: 16000, partEndSample: 32000 });
+  assert.equal(meta.t0_offset_ms, 1000, '16000 采样 @16k = 1000ms');
 });
 
 test('§2.2 产出 MD5 与内容一致', async () => {
@@ -433,14 +433,14 @@ test('§3.3.3 anchorMode=abs_capture_time 使用客户端采集时刻锚定', ()
     seq: 0, rtpTs: 0, arrivalMonoMs: 260,
     absCaptureTimeNtp: { seconds: 0, fraction: Math.round((200 / 1000) * 0x1_0000_0000) },
   }));
-  assert.equal(r.placed, 9600, '应以采集时刻 200ms 锚定，而非到达时刻 260ms');
+  assert.equal(r.placed, 3200, '应以采集时刻 200ms 锚定，而非到达时刻 260ms');
   assert.equal(rec.anchorMode, 'abs_capture_time');
 });
 
 test('§3.3.3 abs_capture_time 缺失时回退到到达锚定', () => {
   const { rec } = newRecorder({ anchorMode: 'abs_capture_time' });
   const r = rec.write(mkFrame({ seq: 0, rtpTs: 0, arrivalMonoMs: 260 }));
-  assert.equal(r.placed, Math.round((260 * 48000) / 1000));
+  assert.equal(r.placed, Math.round((260 * A.LIVE_SAMPLE_RATE) / 1000));
 });
 
 // ───────────────────────── Registry ─────────────────────────
@@ -450,7 +450,7 @@ test('§3.3.1 RecorderRegistry 管理多说话人并整场等长落盘', async (
   const store = new InMemoryObjectStore();
   const reg = new RecorderRegistry({ store, clock });
   const durationMs = 1000;
-  const total = refSamplesRaw(durationMs);
+  const total = refSamples(durationMs);
 
   for (const spk of ['spk01', 'spk02']) {
     const rec = reg.ensure('s1', spk, 0);
@@ -494,7 +494,7 @@ test('§2.2 Registry：长会话参考轨整场等长且按上限分 part', asyn
   const store = new InMemoryObjectStore();
   const reg = new RecorderRegistry({ store, clock });
   const durationMs = SESSION.MAX_SEC * 1000;
-  const total = refSamplesRaw(durationMs);
+  const total = refSamples(durationMs);
 
   const rec = reg.ensure('s1', 'spk01', 0);
   rec.write(mkFrame({ speakerId: 'spk01', seq: 0, rtpTs: 0, arrivalMonoMs: 0 }));

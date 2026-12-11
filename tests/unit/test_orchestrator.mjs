@@ -9,7 +9,7 @@ import { FakeClock, SystemMonotonicClock, isValidClockReading } from '../../src/
 import {
   Session, SessionOrchestrator, SessionStateError, State, isRecorderBot,
 } from '../../src/server/orchestrator/session.js';
-import { SESSION, targetSamples16k } from '../../contracts/index.js';
+import { SESSION, targetSamples } from '../../contracts/index.js';
 
 const baseInput = (sessionId = 's1') => ({
   sessionId,
@@ -81,7 +81,7 @@ test('§3.1 未开始录制时不能冻结 T_end', () => {
   assert.throws(() => s.closeRecording('manual'), /未开始录制/);
 });
 
-test('§3.1 D = T_end − T0；N = round(D × 16000 / 1000)', () => {
+test('§3.1 D = T_end − T0；N = round(D × 48000 / 1000)（v3.1 交付 48k）', () => {
   const c = new FakeClock(0);
   const s = new Session(baseInput(), c);
   s.startRecording();
@@ -89,8 +89,8 @@ test('§3.1 D = T_end − T0；N = round(D × 16000 / 1000)', () => {
   const tEnd = s.closeRecording('timeout');
   assert.equal(tEnd, 2700000);
   assert.equal(s.durationMs, 2700000);
-  assert.equal(s.targetSamples16k, 43200000);
-  assert.equal(s.targetSamples16k, targetSamples16k(s.durationMs));
+  assert.equal(s.targetSamples, 129600000);
+  assert.equal(s.targetSamples, targetSamples(s.durationMs));
 });
 
 test('§3.1 T_end 冻结后不可延长（再次 closeRecording 被状态机拒绝）', () => {
@@ -124,7 +124,7 @@ test('§3.1 timeout 关闭：D 精确等于 45 分钟（不随 tick 轮询抖动
   c.advance(SESSION.MAX_SEC * 1000 + 1234);   // tick 迟到 1234ms
   s.closeRecording('timeout');
   assert.equal(s.durationMs, SESSION.MAX_SEC * 1000, '硬上限必须是确定值');
-  assert.equal(s.targetSamples16k, 43200000);
+  assert.equal(s.targetSamples, 129600000);
 });
 
 test('§3.1 手动关闭在容差内允许（tick 尚未触发的正常情形）', () => {
@@ -306,7 +306,7 @@ test('§3.1 tick：达到 45min 硬上限 → CLOSING(timeout)，D 精确等于�
   assert.deepEqual(o.tick(), [{ sessionId: 's1', reason: 'timeout' }]);
   const s = o.get('s1');
   assert.equal(s.durationMs, SESSION.MAX_SEC * 1000, '硬上限必须精确，不随 tick 抖动');
-  assert.equal(s.targetSamples16k, 43200000);
+  assert.equal(s.targetSamples, 129600000);
 });
 
 test('§3.1 tick：非 RECORDING 状态不触发关闭', () => {

@@ -24,7 +24,7 @@ import { RecorderRegistry } from '../../src/server/recorder/recorder.js';
 import { A, RECORDER, SESSION } from '../../contracts/index.js';
 
 const silentLogger = { error: () => {} };
-const FRAME = A.FRAME_SAMPLES_RAW;
+const FRAME = A.LIVE_FRAME_SAMPLES;   // v3.1 实时链路 / 参考轨 16k
 
 // ───────────────────────── 握手 ─────────────────────────
 
@@ -503,7 +503,7 @@ test('§3.3.2 WS 媒体帧到达时刻取服务端单调时钟', async () => {
     const rec = await until(() => recorders.get('s1', 'spk01'));
     await until(() => rec.framesWritten === 1);
     // 锚点 = 首帧到达时刻（500ms → 24000 采样），与客户端发送时刻无关
-    assert.equal(rec.stats().anchorSample, Math.round((500 * 48000) / 1000));
+    assert.equal(rec.stats().anchorSample, Math.round((500 * A.LIVE_SAMPLE_RATE) / 1000));
     c.ws.close();
   });
 });

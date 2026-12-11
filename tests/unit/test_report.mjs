@@ -110,7 +110,7 @@ import { FakeClock } from '../../src/server/orchestrator/clock.js';
 import { ChunkUploadService } from '../../src/server/upload/chunks.js';
 import { InMemoryObjectStore, md5Hex } from '../../src/server/upload/store.js';
 import { RecorderRegistry } from '../../src/server/recorder/recorder.js';
-import { A, refSamplesRaw } from '../../contracts/index.js';
+import { A, refSamples } from '../../contracts/index.js';
 
 const silentLogger = { error: () => {} };
 const jsonReq = (method, payload) => ({
@@ -129,7 +129,7 @@ async function withManifestSession(fn, sessionId = 's1') {
   const { url } = await api.listen(0, '127.0.0.1');
   try {
     const durationMs = 1000;
-    const total = refSamplesRaw(durationMs);
+    const total = refSamples(durationMs);
     await fetch(url + '/api/session', jsonReq('POST', {
       sessionId, topic: 't', language: 'de', recordTime: 'rt',
     }));
@@ -140,10 +140,10 @@ async function withManifestSession(fn, sessionId = 's1') {
     for (let i = 0; i < 10; i += 1) {
       rec.write({
         speakerId: 'spk01', seq: i, rtpTs: rtp,
-        samples: new Int16Array(A.FRAME_SAMPLES_RAW).fill(1000),
+        samples: new Int16Array(A.LIVE_FRAME_SAMPLES).fill(1000),
         plc: false, arrivalMonoMs: i * 20,
       });
-      rtp += A.FRAME_SAMPLES_RAW;
+      rtp += A.LIVE_FRAME_SAMPLES;
     }
     const samples = new Int16Array(total).fill(7);
     const body = Buffer.from(samples.buffer);

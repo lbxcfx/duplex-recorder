@@ -25,7 +25,42 @@ export const UPLOAD_POLICY = Object.freeze({
   BASE_DELAY_MS: 500,
   BACKOFF_FACTOR: 2,
   MAX_DELAY_MS: 15000,
+  /** 结算期"直到传完"循环：两轮之间的退避上限 */
+  SETTLE_MAX_DELAY_MS: 30000,
 });
+
+/**
+ * 结算轮次之间的退避（无限重试，封顶）。
+ * @param {number} round 从 0 开始
+ * @returns {number}
+ */
+export function settleBackoffMs(round) {
+  const d = 1000 * (2 ** Math.min(round, 10));
+  return Math.min(d, UPLOAD_POLICY.SETTLE_MAX_DELAY_MS);
+}
+
+/**
+ * 失败分类（结算循环用）。
+ * @param {number|null} status
+ * @returns {'auth'|'gone'|'drop'|'retry'}
+ *   auth：令牌失效，停止并保留本地数据（重新登录后续传）
+ *   gone：会话不存在，本地数据无处可交
+ *   drop：请求本身被拒（409 会话已关闭/内容冲突、400、413），重试必然失败
+ *   retry：网络/服务端瞬时错误
+ */
+export function classifyFailure(status) {
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 404) return 'gone';
+  if (status != null && NON_RETRYABLE.has(status)) return 'drop';
+  return 'retry';
+}
+
+export class UploadAuthError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UploadAuthError';
+  }
+}
 
 /** 不可重试的状态码：重试必然再次失败。 */
 const NON_RETRYABLE = new Set([400, 409, 413, 414, 415]);
@@ -118,7 +153,10 @@ export class ChunkUploader {
    * @returns {Promise<{uploaded: number, skipped: number, failed: Array<object>}>}
    */
   async uploadAll({ onProgress = () => {} } = {}) {
-    const pending = await this._buffer.pending();
+    // 只枚举描述符，PCM 在上传时按需读取（大积压不占内存）
+    const pending = typeof this._buffer.pendingDescriptors === 'function'
+      ? await this._buffer.pendingDescriptors()
+      : await this._buffer.pending();
     if (pending.length === 0) {
       onProgress(0, 0);
       return { uploaded: 0, skipped: 0, failed: [] };
@@ -156,8 +194,16 @@ export class ChunkUploader {
         const i = next;
         next += 1;
         if (i >= queue.length) return;
-        const chunk = queue[i];
+        let chunk = queue[i];
         try {
+          if (!chunk.samples) {
+            chunk = await this._buffer.load(chunk);
+            if (!chunk) {        // 已被其他上传轮确认删除
+              done += 1;
+              onProgress(done, pending.length);
+              continue;
+            }
+          }
           await this._uploadWithRetry(chunk);
           await this._buffer.ack(chunk.segmentId, chunk.chunkIndex);
         } catch (e) {
@@ -181,6 +227,74 @@ export class ChunkUploader {
     await Promise.all(workers);
 
     return { uploaded: queue.length - failed.length, skipped, failed };
+  }
+
+  /**
+   * 结算：**直到全部传完**（审查 M7）。
+   *
+   * 每轮调用 uploadAll；可重试失败按封顶退避无限重试，并可被 `waitForOnline`
+   * 提前唤醒（浏览器 'online' 事件）。被服务端明确拒绝的分片（409/400/413）
+   * 与会话不存在（404）时丢弃并记录；令牌失效（401/403）抛 UploadAuthError，
+   * 本地数据保留待重新登录后续传。
+   *
+   * @param {Object} [opts]
+   * @param {(done: number, total: number) => void} [opts.onProgress]
+   * @param {(info: {round: number, delayMs: number, failed: number, error?: string}) => void} [opts.onWait]
+   * @param {(ms: number) => Promise<void>} [opts.wait] 轮间等待（默认 sleep；可接入 online 事件提前返回）
+   * @param {() => boolean} [opts.shouldStop] 外部中止
+   * @returns {Promise<{uploaded: number, skipped: number, dropped: Array<object>, rounds: number}>}
+   */
+  async uploadUntilDone({
+    onProgress = () => {}, onWait = () => {}, wait = this._sleep, shouldStop = () => false,
+  } = {}) {
+    let uploaded = 0;
+    let skipped = 0;
+    /** @type {Array<object>} */
+    const dropped = [];
+    for (let round = 0; ; round += 1) {
+      if (shouldStop()) throw new Error('上传已中止');
+      let r;
+      try {
+        r = await this.uploadAll({ onProgress });
+      } catch (e) {
+        const kind = classifyFailure(e.status ?? null);
+        if (kind === 'auth') throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+        if (kind === 'gone' || kind === 'drop') {
+          for (const d of await this._pendingList()) {
+            await this._buffer.ack(d.segmentId, d.chunkIndex);
+            dropped.push({ segmentId: d.segmentId, chunkIndex: d.chunkIndex, status: e.status, message: e.message });
+          }
+          return { uploaded, skipped, dropped, rounds: round + 1 };
+        }
+        const delayMs = settleBackoffMs(round);
+        onWait({ round, delayMs, failed: -1, error: e.message });
+        await wait(delayMs);
+        continue;
+      }
+      uploaded += r.uploaded;
+      skipped += r.skipped;
+      let retryable = 0;
+      for (const f of r.failed) {
+        const kind = classifyFailure(f.status);
+        if (kind === 'auth') throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+        if (kind === 'retry') {
+          retryable += 1;
+        } else {
+          await this._buffer.ack(f.segmentId, f.chunkIndex);
+          dropped.push(f);
+        }
+      }
+      if (retryable === 0) return { uploaded, skipped, dropped, rounds: round + 1 };
+      const delayMs = settleBackoffMs(round);
+      onWait({ round, delayMs, failed: retryable });
+      await wait(delayMs);
+    }
+  }
+
+  async _pendingList() {
+    return typeof this._buffer.pendingDescriptors === 'function'
+      ? this._buffer.pendingDescriptors()
+      : this._buffer.pending();
   }
 
   /**

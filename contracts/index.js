@@ -42,31 +42,34 @@ export const NAMING = CONSTANTS.NAMING;
 export const RTT = CONSTANTS.RTT;
 export const PORTAL = CONSTANTS.PORTAL;
 
+/** manifest 结构版本（v3.1：交付 48k、参考轨 16k；字段 target_samples 取代 target_samples_16k） */
+export const MANIFEST_SCHEMA_VERSION = '2.0';
+
 /**
- * 目标采样点数 N = round(D_ms × 16000 / 1000)。方案 v3.0 §3.1。
+ * 交付轨目标采样点数 N = round(D_ms × OUT_SAMPLE_RATE / 1000)（48k）。方案 v3.1 §3.1。
  * @param {number} durationMs
  * @returns {number}
  */
-export function targetSamples16k(durationMs) {
+export function targetSamples(durationMs) {
   return Math.round((durationMs * A.OUT_SAMPLE_RATE) / 1000);
 }
 
 /**
- * 参考轨整场采样点数 = round(D_ms × 48000 / 1000)。方案 v3.0 §2.2 不变量 3。
+ * 参考轨整场采样点数 = round(D_ms × LIVE_SAMPLE_RATE / 1000)（16k）。不变量 I3。
  * @param {number} durationMs
  * @returns {number}
  */
-export function refSamplesRaw(durationMs) {
-  return Math.round((durationMs * A.RAW_SAMPLE_RATE) / 1000);
+export function refSamples(durationMs) {
+  return Math.round((durationMs * A.LIVE_SAMPLE_RATE) / 1000);
 }
 
 /**
- * loss_mask 字节数 = ceil(sampleCount / FRAME_SAMPLES_RAW)。方案 v3.0 §2.3。
- * @param {number} sampleCount
+ * 参考轨 loss_mask 字节数 = ceil(sampleCount / LIVE_FRAME_SAMPLES)（每 20ms 帧一字节）。§2.3。
+ * @param {number} sampleCount 参考轨（16k）采样点数
  * @returns {number}
  */
 export function maskLength(sampleCount) {
-  return Math.ceil(sampleCount / A.FRAME_SAMPLES_RAW);
+  return Math.ceil(sampleCount / A.LIVE_FRAME_SAMPLES);
 }
 
 /**
@@ -77,6 +80,15 @@ export function assertConstantsConsistent() {
   if (A.FRAME_SAMPLES_RAW !== (A.RAW_SAMPLE_RATE * A.FRAME_MS) / 1000) {
     problems.push('FRAME_SAMPLES_RAW 与 RAW_SAMPLE_RATE×FRAME_MS 不一致');
   }
+  if (A.LIVE_FRAME_SAMPLES !== (A.LIVE_SAMPLE_RATE * A.FRAME_MS) / 1000) {
+    problems.push('LIVE_FRAME_SAMPLES 与 LIVE_SAMPLE_RATE×FRAME_MS 不一致');
+  }
+  if (A.RAW_SAMPLE_RATE % A.LIVE_SAMPLE_RATE !== 0) {
+    problems.push('RAW_SAMPLE_RATE 必须是 LIVE_SAMPLE_RATE 的整数倍（客户端整数倍抽取）');
+  }
+  if (A.OUT_SAMPLE_RATE !== A.RAW_SAMPLE_RATE) {
+    problems.push('OUT_SAMPLE_RATE 必须等于 RAW_SAMPLE_RATE（方案 v3.1：交付 48k，不重采样）');
+  }
   if (CHUNK.SAMPLES_RAW !== A.RAW_SAMPLE_RATE * CHUNK.SEC) {
     problems.push('CHUNK.SAMPLES_RAW 与 RAW_SAMPLE_RATE×CHUNK.SEC 不一致');
   }
@@ -86,8 +98,11 @@ export function assertConstantsConsistent() {
   if (A.OUT_BYTES_PER_HOUR !== A.OUT_SAMPLE_RATE * A.OUT_BITS / 8 * 3600) {
     problems.push('OUT_BYTES_PER_HOUR 计算不一致');
   }
-  if (RESAMPLE.CUTOFF_HZ >= A.OUT_SAMPLE_RATE / 2) {
-    problems.push('RESAMPLE.CUTOFF_HZ 必须小于奈奎斯特频率 8000Hz（方案 §3.5）');
+  if (RESAMPLE.CUTOFF_HZ >= A.LIVE_SAMPLE_RATE / 2) {
+    problems.push('RESAMPLE.CUTOFF_HZ 必须小于实时链路奈奎斯特频率 8000Hz');
+  }
+  if (RECORDER.MAX_SAMPLES_PER_PART % A.LIVE_FRAME_SAMPLES !== 0) {
+    problems.push('RECORDER.MAX_SAMPLES_PER_PART 必须是 LIVE_FRAME_SAMPLES 的整数倍（掩码按帧切 part）');
   }
   if (MUTE.STOP_MIC_TRACK_ON_MUTE !== false) {
     problems.push('STOP_MIC_TRACK_ON_MUTE 必须为 false（方案 v3.0 §3.2 / H1）');

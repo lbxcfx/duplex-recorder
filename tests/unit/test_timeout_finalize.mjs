@@ -10,7 +10,7 @@ import { SessionOrchestrator } from '../../src/server/orchestrator/session.js';
 import { FakeClock } from '../../src/server/orchestrator/clock.js';
 import { InMemoryObjectStore } from '../../src/server/upload/store.js';
 import { ChunkUploadService } from '../../src/server/upload/chunks.js';
-import { SESSION, refSamplesRaw, maskLength } from '../../contracts/index.js';
+import { A, SESSION, refSamples, maskLength } from '../../contracts/index.js';
 
 const SR = 48000;
 
@@ -112,11 +112,11 @@ test('ManifestBuilder truncateToReceived：截断 manifest 通过六条不变量
   clock.advance(90_000);
   orch.endRecording('s2', 'manual');
   // 参考轨桩：整场 90s 等长（I3 只约束参考轨，与本地缺块无关）
-  const refN = refSamplesRaw(90_000);
+  const refN = refSamples(90_000);
   const fakeRecorders = {
     partsFor: () => [{
       part: 1, object_key: 'ref/s2/spk01_p1.pcm', mask_object_key: 'ref/s2/spk01_p1.mask',
-      sample_rate: SR, sample_count: refN, mask_length: maskLength(refN),
+      sample_rate: A.LIVE_SAMPLE_RATE, sample_count: refN, mask_length: maskLength(refN),
       t0_offset_ms: 0, md5: 'y',
     }],
     recorderInfo: () => ({ leader_identity: null, parts: [], switchovers: [] }),

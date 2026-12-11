@@ -15,8 +15,15 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 MODEL = ROOT / "models" / "silero_vad.onnx"
+try:
+    import onnxruntime  # noqa: F401
+    _HAS_ORT = True
+except ImportError:
+    _HAS_ORT = False
+
 pytestmark = pytest.mark.skipif(
-    not MODEL.exists(), reason="Silero 模型未下载（models/silero_vad.onnx）")
+    not MODEL.exists() or not _HAS_ORT,
+    reason="Silero 模型未下载（models/silero_vad.onnx）或 onnxruntime 未安装")
 
 SR = 16000
 

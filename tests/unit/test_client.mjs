@@ -282,6 +282,8 @@ test('§3.2 start()：启动即开麦，首个分段从 0 开始', async () => {
 test('§3.2 闭麦边界以 worklet 回报的 audio_sample_index 为权威', async () => {
   const rig = captureRig();
   await rig.engine.start();
+  // 先录满 48000 采样（段内有真实数据），再收到 worklet 边界
+  for (let i = 0; i < 48000 / QUANTUM; i += 1) rig.emitQuantum(i * QUANTUM);
   rig.clock.now = 111;
   rig.emitBoundary(true, 48000);
   assert.equal(rig.segEnds.length, 1);
@@ -348,14 +350,17 @@ test('§3.2 setMuted：仅向 worklet 发 set-muted，不释放轨道', async ()
   assert.equal(MUTE.STOP_MIC_TRACK_ON_MUTE, false);
 });
 
-test('§3.3 媒体帧：每 960 采样一帧', async () => {
+test('§3.3 媒体帧：每 960 个 48k 采样一帧，抽取为 320 个 16k 采样上行（v3.1）', async () => {
   const rig = captureRig();
   await rig.engine.start();
   // 960 / 128 = 7.5 个量子 → 第 8 个量子触发首帧
   for (let i = 0; i < 8; i += 1) rig.emitQuantum(i * QUANTUM);
   assert.equal(rig.frames.length, 1);
-  assert.equal(rig.frames[0].samples.length, FRAME);
-  assert.equal(rig.frames[0].samples[0], 1000);
+  assert.equal(rig.frames[0].samples.length, A.LIVE_FRAME_SAMPLES);
+  assert.equal(rig.frames[0].sampleRate, A.LIVE_SAMPLE_RATE);
+  assert.equal(rig.frames[0].endSampleIndex, FRAME, 'endSampleIndex 仍是 48k 音频时钟');
+  // 抽取 FIR 起始有 ~1ms 暂态，之后直流 1000 保持
+  assert.ok(Math.abs(rig.frames[0].samples[100] - 1000) <= 5);
   assert.equal(rig.frames[0].plc, false);
 });
 
@@ -399,7 +404,7 @@ test('§3.2 闭麦期间媒体流保持连续（静音帧），参考轨不产�
     assert.equal(rig.frames[i].startSampleIndex,
       rig.frames[i - 1].startSampleIndex + FRAME, '帧起点连续');
     assert.equal(rig.frames[i].seq, rig.frames[i - 1].seq + 1, 'seq 连续（无缺口）');
-    assert.equal(rig.frames[i].rtpTs, rig.frames[i - 1].rtpTs + FRAME, 'rtpTs 连续');
+    assert.equal(rig.frames[i].rtpTs, rig.frames[i - 1].rtpTs + A.LIVE_FRAME_SAMPLES, 'rtpTs 连续（16k 时钟）');
   }
   // 边界回调携带 worklet 权威索引（L-a）
   assert.equal(boundaries.length, 1);
@@ -446,7 +451,7 @@ test('§3.2 帧在量子中途填满时后续帧起点正确（_accStart 不得�
   assert.equal(rig.frames.length, 2);
   assert.equal(rig.frames[1].startSampleIndex, 960, '第二帧起点必须是 960 而非 null');
   assert.equal(rig.frames[1].seq, 1);
-  assert.equal(rig.frames[1].rtpTs, 960);
+  assert.equal(rig.frames[1].rtpTs, 320, 'rtpTs 走 16k 时钟 = 960 / 3');
 });
 
 test('§3.2 stop()：闭合分段、停止轨道、拒绝后续写入', async () => {
