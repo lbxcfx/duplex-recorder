@@ -28,7 +28,7 @@
 
   "SESSION": {
     "MAX_SEC": 2700,
-    "MIN_SEC": 300,
+    "MIN_SEC": 0,
     "MAX_PARTICIPANTS": 17,
     "MAX_SPEAKERS": 15,
     "ALL_LEFT_GRACE_MS": 10000,
