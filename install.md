@@ -76,7 +76,7 @@ Node 服务 duplex-recorder（systemd 守护）
    - 隐私政策与**录音单独同意**。当前前端**没有**同意勾选页，须补上，或在线下签署后把同意编号写入 `consent_id`；
    - 数据保存期限与删除流程；
    - 如数据需出境，走相应合规流程。
-4. **代码纳入版本管理**：当前工程目录不是 git 仓库。上线前先 `git init` 并提交，打 tag（如 `v3.1.0`），回滚与审计都依赖它。
+4. **版本标记**：代码在 GitHub `lbxcfx/duplex-recorder`。每次上线前给要部署的提交打 tag（如 `v3.1.0`），第 4、11 节的版本目录与之一一对应，回滚与审计都依赖它。
 
 ---
 
@@ -127,9 +127,9 @@ chown -R duplex:duplex /srv/duplex
 ```bash
 # 4.1 从发布机拷贝代码（排除开发数据与测试产物）
 REL=v3.1.0
-rsync -a --delete \
-  --exclude '.git' --exclude 'data/' --exclude 'node_modules/' --exclude '__pycache__/' \
-  <你的代码目录>/duplex-recorder/  /opt/duplex-recorder/releases/$REL/
+git clone --depth 1 --branch $REL https://github.com/lbxcfx/duplex-recorder.git /opt/duplex-recorder/releases/$REL
+#   服务器访问 GitHub 不通时，在发布机上 git archive 打包后拷贝：
+#   git archive --format=tar.gz -o duplex-$REL.tgz $REL   →  scp 到服务器后解压到 releases/$REL/
 ln -sfn /opt/duplex-recorder/releases/$REL /opt/duplex-recorder/app
 chown -R root:root /opt/duplex-recorder/releases     # 代码只读，服务账号不可改
 
