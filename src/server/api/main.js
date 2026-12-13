@@ -24,6 +24,7 @@ import { StaticFileService } from './static.js';
 import { SpeakerMetaStore } from './speaker-meta.js';
 import { AuthService } from '../portal/auth.js';
 import { MeetingService } from '../portal/meetings.js';
+import { liveKitConfigFromEnv } from '../rtc/livekit.js';
 import { ensureDevCert, localIPv4s } from '../../../scripts/gen-dev-cert.mjs';
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -184,10 +185,14 @@ if (restored > 0) console.log(`[duplex-recorder] 已从对象存储恢复 ${rest
 const refRestored = await recorders.rehydrate();
 if (refRestored > 0) console.log(`[duplex-recorder] 已恢复 ${refRestored} 条参考轨索引`);
 
+const rtc = liveKitConfigFromEnv(process.env);
 const api = createApiServer({
   orchestrator, uploads, recorders, transport, staticFiles, speakerMeta,
-  auth, meetings, adminToken, store,
+  auth, meetings, adminToken, store, rtc,
 });
+console.log(rtc
+  ? `[duplex-recorder] 会中实时收听：WebRTC（LiveKit ${rtc.url}），失败时回退 WS`
+  : '[duplex-recorder] 会中实时收听：WS（未配置 LIVEKIT_*）');
 const reportsRestored = await api.rehydrateReports();
 if (reportsRestored > 0) console.log(`[duplex-recorder] 已恢复 ${reportsRestored} 份 manifest（报表数据源）`);
 if (!adminToken) console.log('[duplex-recorder] 未设置 ADMIN_TOKEN：运维接口仅允许本机访问');

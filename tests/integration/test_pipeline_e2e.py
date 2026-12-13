@@ -300,12 +300,12 @@ def test_e2e_unhealable_gap_blocks(tmp_path):
     assert not list(out.rglob("*.wav")) if out.exists() else True
 
 
-def test_e2e_short_session_blocks(tmp_path):
-    """D < 5min → 过短作废（L-c），无交付物。"""
+def test_e2e_short_session_delivers(tmp_path):
+    """无最短时长限制（SESSION.MIN_SEC=0）：D < 5min 的短会话正常交付。"""
     store, manifest, _ = build_session(tmp_path, duration_sec=240)
-    with pytest.raises(PipelineBlocked) as ei:
-        run(manifest, store, tmp_path / "d")
-    assert ei.value.stage == "layer3"
+    result = run(manifest, store, tmp_path / "d")
+    assert result.ok, result.problems
+    assert list((tmp_path / "d").rglob("*.wav"))
 
 
 def test_e2e_manifest_invariant_rejected(tmp_path):
@@ -318,7 +318,7 @@ def test_e2e_manifest_invariant_rejected(tmp_path):
 
 
 def test_e2e_cli_exit_codes(tmp_path):
-    """CLI：成功退出码 0；硬门禁失败退出码 2。"""
+    """CLI：成功退出码 0（含 D < 5min 短会话）；硬门禁失败退出码 2。"""
     import subprocess
     store, manifest, _ = build_session(tmp_path)
     mpath = tmp_path / "manifest.json"
@@ -330,11 +330,8 @@ def test_e2e_cli_exit_codes(tmp_path):
         cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads(proc.stdout)["ok"] is True
-    manifest["duration_ms"] = 240_000
-    manifest["t_end_mono_ms"] = manifest["t0_mono_ms"] + 240_000
-    manifest["target_samples"] = target_samples(240_000)
-    # 同步裁剪 ref/segments 使 manifest 合法但过短
-    store2, manifest2, _ = build_session(tmp_path / "short", duration_sec=240)
+    # 短会话（4min）不再作废：退出码 0
+    _, manifest2, _ = build_session(tmp_path / "short", duration_sec=240)
     mpath2 = tmp_path / "m2.json"
     mpath2.write_text(json.dumps(manifest2), encoding="utf-8")
     proc2 = subprocess.run(
@@ -342,8 +339,23 @@ def test_e2e_cli_exit_codes(tmp_path):
          "--manifest", str(mpath2), "--store", str(tmp_path / "short" / "store"),
          "--out", str(tmp_path / "d2")],
         cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
-    assert proc2.returncode == 2
-    assert json.loads(proc2.stdout)["blocked_stage"] == "layer3"
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    # 硬门禁失败（本地缺块且参考轨同区间 recorder_gap → 不可修复）：退出码 2
+    store3, manifest3, _ = build_session(tmp_path / "gap", drop_local_span=(60, 150))
+    mkey = manifest3["speakers"][0]["ref_parts"][0]["mask_object_key"]
+    m = bytearray(store3.get(mkey))
+    m[60 * SR // FRAME:150 * SR // FRAME] = bytes([RECORDER["MASK_RECORDER_GAP"]]) * (90 * SR // FRAME)
+    store3.put(mkey, bytes(m))
+    mpath3 = tmp_path / "m3.json"
+    mpath3.write_text(json.dumps(manifest3), encoding="utf-8")
+    proc3 = subprocess.run(
+        [sys.executable, "-m", "src.pipeline.cli",
+         "--manifest", str(mpath3), "--store", str(tmp_path / "gap" / "store"),
+         "--out", str(tmp_path / "d3")],
+        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+    assert proc3.returncode == 2, proc3.stdout + proc3.stderr
+    assert json.loads(proc2.stdout)["ok"] is True
+    assert json.loads(proc3.stdout)["blocked_stage"] in ("heal", "layer3")
 
 
 def test_e2e_peak_memory_bounded(tmp_path):

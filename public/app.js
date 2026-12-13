@@ -16,7 +16,7 @@ import {
   voiceBandRms, voiceLikeLevelDb, isVirtualAudioDevice, prejoinGate,
   SPEECH_INDICATOR_DB, SPEECH_INDICATOR_RELEASE_MS,
 } from '../src/client/ui/devicetest.js';
-import { CaptureEngine, CAPTURE_CONSTRAINTS } from '../src/client/capture/capture.js';
+import { CaptureEngine, openMicStream } from '../src/client/capture/capture.js';
 import { ChunkAssembler, ChunkBuffer, BufferOverflowError } from '../src/client/chunker/buffer.js';
 import { IndexedDbChunkStore, InMemoryChunkStore } from '../src/client/chunker/store.js';
 import {
@@ -28,6 +28,7 @@ import {
   registryAdd, registryRemove, leftoverCandidates, STALE_MS,
 } from '../src/client/session/attempt.js';
 import { RoomSocket } from '../src/client/net/room-socket.js';
+import { RtcListener } from '../src/client/net/rtc-listen.js';
 import { parseDownlinkFrame, DOWNLINK } from '../src/client/playback/jitter.js';
 import {
   micIconSvg, micLevelFromDb, MicLevelSmoother, MIC_SPEAKING_LEVEL,
@@ -148,6 +149,12 @@ let playNode = null;
 let playGain = null;
 let listening = true;
 let selectedSinkId = '';
+/** 会中收听通道：WebRTC（LiveKit）优先，失败/断开回退 WS 下行 */
+/** @type {RtcListener|null} */
+let rtc = null;
+let rtcActive = false;
+let rtcAutoplayBlocked = false;
+let rtcRetryTimer = null;
 /** 采集上下文实际采样率（≠48000 时 worklet 换算到 48k） */
 let captureRateHz = A.RAW_SAMPLE_RATE;
 /** @type {{pc: number}|null} 采集上下文挂起起点 */
@@ -222,6 +229,7 @@ function resetAttempt() {
   restartingInput = false;
   captureRateHz = A.RAW_SAMPLE_RATE;
   mutedMap.clear();
+  mutedEventAt.clear();
   banners.clear();
   renderBanner();
   $('btn-mute').disabled = false;
@@ -839,9 +847,8 @@ $('btn-mic-test').addEventListener('click', async () => {
     if (micVirtualDevice) {
       $('mic-hint').textContent = '注意：当前选的是虚拟声卡（ToDesk 等），通常收不到你说的话；听不到声音就请改选真实麦克风。';
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { ...CAPTURE_CONSTRAINTS, ...(selectedMicId ? { deviceId: { ideal: selectedMicId } } : {}) },
-    });
+    // exact 打开所选设备（ideal 会被浏览器"择优"换成别的设备，见 openMicStream）
+    const stream = await openMicStream(navigator.mediaDevices, selectedMicId);
     // 诊断：浏览器**实际**生效的约束/设备（请求 ≠ 生效；Windows 音频增强
     // 可能在驱动层另行处理）。只打印设备技术信息，不含任何账号/姓名。
     const actual = stream.getAudioTracks()[0]?.getSettings?.() ?? {};
@@ -925,7 +932,11 @@ $('btn-mic-test').addEventListener('click', async () => {
       // 没在交付人声，直接告诉用户"选错了设备"，别让他去调系统音量瞎折腾。
       // 阈值 0.5：实测无输入设备 66–69% 的帧属于这一类，正常麦克风仅 2–3%。
       const mostlyNonVoice = framesTotal > 0 && framesNonVoice / framesTotal > 0.5;
-      $('mic-hint').textContent = mostlyNonVoice
+      $('mic-hint').textContent = micVirtualDevice
+        ? '当前选的是远程桌面软件（ToDesk 等）的虚拟声卡，它收不到你说的话。'
+          + '请在你面前的电脑或手机上直接用浏览器打开本网站；'
+          + '若必须在远程电脑上使用，请先在远程软件里开启“麦克风重定向”，再重新检测。'
+        : mostlyNonVoice
         ? '这个设备没有交付人声信号（收到的只是低频摆动）：请改选正在使用的麦克风，'
           + '或确认系统"输入音量"不为 0；仍不行就在系统声音设置里换一个输入设备。'
         : '没有收到声音：请确认①下拉框选的是正在用的麦克风；'
@@ -1131,7 +1142,8 @@ async function enterRoom({ cap, play }) {
     url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`
       + `/api/ws?session=${encodeURIComponent(sessionId)}&identity=${encodeURIComponent(identity)}`
       + `&kind=standard&speaker=${encodeURIComponent(speakerId)}`
-      + `&token=${encodeURIComponent(authToken ?? '')}&name=${encodeURIComponent(roomDisplayName)}`,
+      + `&token=${encodeURIComponent(authToken ?? '')}&name=${encodeURIComponent(roomDisplayName)}`
+      + (rtcActive ? '&listen=0' : ''),
     onText: onRoomMessage,
     onBinary: onDownlink,
     onStatus: onSocketStatus,
@@ -1194,6 +1206,7 @@ async function enterRoom({ cap, play }) {
   renderMembersFrom(info.participants);
   showView('view-room');
   startSpeechIndicator();
+  startRtc();
   checkClockJump();
 
   try {
@@ -1201,7 +1214,10 @@ async function enterRoom({ cap, play }) {
   } catch { wakeLock = null; }
 
   let lastPingAt = 0;
+  let pingTicks = 0;
+  lastPongAt = performance.now();
   onPong = () => {
+    lastPongAt = performance.now();
     const rtt = performance.now() - lastPingAt;
     rttSamples.push(rtt);
     if (rttSamples.length > 2000) rttSamples.splice(0, rttSamples.length - 2000);
@@ -1211,8 +1227,18 @@ async function enterRoom({ cap, play }) {
   };
   pingTimer = setInterval(() => {
     checkClockJump();   // 采集期时钟跳变检测（方案 §3.3.3）
-    lastPingAt = performance.now();
+    const now = performance.now();
+    // 连接假死：长时间收不到 pong（弱网 TCP 半开，看似在线实则收不到任何通知）→ 立即重连
+    if (roomSocket?.isOpen && now - lastPongAt > PONG_TIMEOUT_MS) {
+      console.warn(`[room] ${Math.round(now - lastPongAt)}ms 未收到心跳回应，主动重连`);
+      lastPongAt = now;
+      roomSocket.reconnectNow();
+    }
+    lastPingAt = now;
     roomSocket?.sendJson({ t: 'ping' });
+    // 定期校对成员与静音状态：实时通知在弱网下可能丢失，这里保证几秒内自愈
+    pingTicks += 1;
+    if (pingTicks % 3 === 0) refreshPeers();
   }, 2000);
 
   // 后台持续上传（方案 §3.4.1：上传确认即删，不能等结算才传）
@@ -1417,10 +1443,18 @@ function onCaptureContextState() {
 
 /** 尝试恢复被挂起的上下文（需要用户手势的浏览器在点击时生效）。 */
 function resumeContexts() {
+  if (rtcAutoplayBlocked) rtc?.startAudio();
   if (audioCtx && audioCtx.state !== 'running' && audioCtx.state !== 'closed') audioCtx.resume().catch(() => {});
   if (playCtx && playCtx.state !== 'running' && playCtx.state !== 'closed') playCtx.resume().catch(() => {});
 }
 document.addEventListener('pointerdown', resumeContexts, { passive: true });
+// 网络恢复（切换 Wi-Fi / 网线重新插上）：立刻重连会议，不等退避计时；
+// 若旧连接仍"看似在线"（换网后旧 TCP 已失效），先发一次心跳，由假死检测兜底。
+window.addEventListener('online', () => {
+  if (!roomSocket || settling) return;
+  if (roomSocket.isOpen) roomSocket.sendJson({ t: 'ping' });
+  else roomSocket.retryNow();
+});
 
 /** 麦克风轨道结束（拔出/蓝牙断开/被系统收回）：自动重新打开，worklet 期间补零。 */
 async function handleTrackEnded() {
@@ -1434,7 +1468,8 @@ async function handleTrackEnded() {
         const fromLabel = capture.inputLabel;
         const at = capture.audioClockEnd;
         await capture.restartInput({ deviceId: selectedMicId });
-        // deviceId 用 ideal：原设备不在时浏览器会打开别的麦克风，同样算一次换麦
+        rtc?.replaceMicTrack(capture.inputTrack).catch(() => {});
+        // 原设备不在时 openMicStream 回退系统默认麦克风，同样算一次换麦
         if (capture.inputDeviceId && fromId && capture.inputDeviceId !== fromId) {
           recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'auto_reconnect');
         }
@@ -1457,6 +1492,10 @@ navigator.mediaDevices?.addEventListener?.('devicechange', () => {
 
 /** @type {() => void} */
 let onPong = () => {};
+/** 最近一次收到 pong 的时刻（假死检测） */
+let lastPongAt = 0;
+/** 超过此时长收不到 pong 即判定连接假死（心跳 2s 一次 → 约 6 次未回） */
+const PONG_TIMEOUT_MS = 12000;
 
 function onRoomMessage(msg) {
   if (msg.t === 'state') {
@@ -1471,6 +1510,7 @@ function onRoomMessage(msg) {
     refreshPeers();
   } else if (msg.t === 'track-muted' || msg.t === 'track-unmuted') {
     mutedMap.set(msg.identity, msg.t === 'track-muted');
+    mutedEventAt.set(msg.identity, performance.now());
     renderMembers();
   }
 }
@@ -1484,6 +1524,7 @@ function onSocketStatus(s) {
 }
 
 function onSocketJoined(msg, { reconnect }) {
+  lastPongAt = performance.now();
   if (!reconnect) return;
   // 重连后同步本端静音态与成员列表
   if (capture?.muted) roomSocket?.sendJson({ t: 'mute' });
@@ -1561,7 +1602,94 @@ window.__duplexDebug = {
   }),
 };
 
+/** 关闭 WebRTC 收听（离会/重置）。 */
+function stopRtc() {
+  clearTimeout(rtcRetryTimer);
+  rtcRetryTimer = null;
+  const r = rtc;
+  rtc = null;
+  rtcActive = false;
+  rtcAutoplayBlocked = false;
+  r?.close().catch(() => {});
+}
+
+/** LiveKit 电平 → 成员"说话绿圈"（与 WS 路径同一显示口径）。 */
+function feedRemoteLevelDb(sourceId, db) {
+  if (sourceId === identity) return;
+  const lvl = micLevelFromDb(db);
+  const now = performance.now();
+  const cur = remoteLevels.get(sourceId);
+  if (!cur || lvl >= cur.lvl || now - cur.at > 100) remoteLevels.set(sourceId, { lvl, at: now });
+}
+
+function updateNetChannel() {
+  $('room-net').title = rtcActive
+    ? '网络往返时延（录音通道）｜实时通话：WebRTC'
+    : '网络往返时延（录音通道）｜实时通话：备用通道';
+  $('room-net').dataset.channel = rtcActive ? 'rtc' : 'ws';
+}
+
+/**
+ * 会中收听改走 WebRTC（LiveKit）。任何一步失败都保持 WS 收听，不影响入会与录音。
+ */
+async function startRtc() {
+  if (rtc || !capture || settling || !sessionId) return;
+  rtcRetryTimer = null;
+  let cfg;
+  try {
+    cfg = await api(`/api/session/${sessionId}/rtc`, 'POST', { identity, name: roomDisplayName });
+  } catch (e) {
+    console.warn('[rtc] 令牌申请失败，继续使用备用通道', e);
+    return;
+  }
+  if (!cfg?.enabled || !capture || settling) return;
+  const r = new RtcListener({
+    onLevel: feedRemoteLevelDb,
+    onLost: ({ reason }) => { if (rtc === r) fallbackToWs(reason); },
+    onAutoplayBlocked: (blocked) => {
+      rtcAutoplayBlocked = blocked;
+      if (blocked) toast('点击页面任意位置，开启对方声音', 4000);
+    },
+  });
+  rtc = r;
+  try {
+    await r.connect({
+      url: cfg.url, token: cfg.token, micTrack: capture.inputTrack,
+      muted: capture.muted, listening, sinkId: selectedSinkId,
+    });
+    if (rtc !== r) { r.close().catch(() => {}); return; }   // 期间已离会
+    rtcActive = true;
+    roomSocket?.sendJson({ t: 'listen', on: false });       // 关闭 WS 下行，省带宽
+    playNode?.port.postMessage({ type: 'enable', enabled: false });
+    updateNetChannel();
+    console.info('[rtc] 实时通话已切换到 WebRTC');
+  } catch (e) {
+    console.warn('[rtc] 连接失败，继续使用备用通道', e);
+    if (rtc === r) rtc = null;
+    r.close().catch(() => {});
+    if (!settling) rtcRetryTimer = setTimeout(startRtc, 60000);
+  }
+}
+
+/** WebRTC 断开：立即恢复 WS 收听，稍后重试 WebRTC。 */
+function fallbackToWs(reason) {
+  const wasActive = rtcActive;
+  const r = rtc;
+  rtc = null;
+  rtcActive = false;
+  rtcAutoplayBlocked = false;
+  r?.close().catch(() => {});
+  if (settling) return;
+  roomSocket?.sendJson({ t: 'listen', on: true });
+  playNode?.port.postMessage({ type: 'enable', enabled: listening });
+  updateNetChannel();
+  if (wasActive) toast('实时通话已切换到备用通道', 3000);
+  console.warn('[rtc] 已回退 WS 收听：', reason);
+  rtcRetryTimer = setTimeout(startRtc, 30000);
+}
+
 function stopPlayback() {
+  stopRtc();
   try { playNode?.disconnect(); } catch { /* 已断开 */ }
   playCtx?.close().catch(() => {});
   playCtx = null;
@@ -1571,7 +1699,7 @@ function stopPlayback() {
 
 /** @param {ArrayBuffer} data */
 function onDownlink(data) {
-  if (!listening) return;
+  if (!listening || rtcActive) return;
   const f = parseDownlinkFrame(data);
   if (!f || f.sourceId === identity) return;
   feedRemoteLevel(f.sourceId, f.pcm);
@@ -1587,8 +1715,9 @@ function updateListenButton() {
 
 $('btn-listen').addEventListener('click', () => {
   listening = !listening;
+  rtc?.setListening(listening);
   if (playGain) playGain.gain.value = listening ? 1 : 0;
-  playNode?.port.postMessage({ type: 'enable', enabled: listening });
+  if (!rtcActive) playNode?.port.postMessage({ type: 'enable', enabled: listening });
   if (listening) resumeContexts();
   updateListenButton();
 });
@@ -1769,8 +1898,15 @@ async function resumeLeftovers() {
 
 let lastParticipants = [];
 
-function renderMembersFrom(participants) {
+function renderMembersFrom(participants, requestedAt = performance.now()) {
   lastParticipants = participants.filter((p) => p.kind === 'standard' && p.left_at_mono_ms === null);
+  // 服务端快照带每人当前静音态：补齐丢失的 track-muted / track-unmuted 通知、后入会者看到已静音的人。
+  // 快照请求发出后又收到过实时通知的，以实时通知为准。
+  for (const p of lastParticipants) {
+    if (p.identity === identity || typeof p.muted !== 'boolean') continue;
+    if ((mutedEventAt.get(p.identity) ?? -Infinity) > requestedAt) continue;
+    mutedMap.set(p.identity, p.muted);
+  }
   renderMembers();
 }
 
@@ -1833,11 +1969,17 @@ function renderMembers() {
   list.replaceChildren(...rows);
 }
 
+let peersSeq = 0;
+/** identity → 最近一次实时静音通知的时刻（比它旧的快照不覆盖静音态） */
+const mutedEventAt = new Map();
 async function refreshPeers() {
+  const seq = ++peersSeq;
+  const requestedAt = performance.now();
   try {
     const snap = await api(`/api/session/${sessionId}`);
-    renderMembersFrom(snap.participants);
-  } catch { /* 会话可能已关闭 */ }
+    if (seq !== peersSeq) return;   // 已有更新的请求发出：丢弃迟到的旧结果
+    renderMembersFrom(snap.participants, requestedAt);
+  } catch { /* 弱网/会话已关闭：下一轮定期校对会再试 */ }
 }
 
 // ── 本地缓冲硬上限（方案 §3.4.1） ──
@@ -1995,6 +2137,7 @@ $('btn-mute').addEventListener('click', () => {
   mutedMap.set(identity, next);
   renderMembers();
   roomSocket?.sendJson({ t: next ? 'mute' : 'unmute' });
+  rtc?.setMuted(next).catch((e) => console.warn('[rtc] 静音同步失败', e));
   pendingMuteClick = { muted: next, click_mono_ms: clickAt, reason: 'user' };
 });
 
@@ -2075,6 +2218,7 @@ async function switchMic(deviceId) {
   const at = capture.audioClockEnd;
   try {
     await capture.restartInput({ deviceId });
+    rtc?.replaceMicTrack(capture.inputTrack).catch((e) => console.warn('[rtc] 换麦同步失败', e));
     selectedMicId = deviceId;
     recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'user');
     toast(`已切换到：${capture.inputLabel || '新麦克风'}`);
@@ -2351,13 +2495,18 @@ window.addEventListener('pageshow', (ev) => {
 // ───────────────────────── 启动 ─────────────────────────
 
 (async function boot() {
-  if (authToken) {
-    try {
-      const { user } = await api('/api/auth/me');
-      authUser = user;
-      enterHome();
-      return;
-    } catch { /* 令牌失效 → 登录页 */ }
+  try {
+    if (authToken) {
+      try {
+        const { user } = await api('/api/auth/me');
+        authUser = user;
+        enterHome();
+        return;
+      } catch { /* 令牌失效 → 登录页 */ }
+    }
+    showView('view-auth');
+  } finally {
+    // 模块与事件绑定已就绪：解除启动遮罩（见 index.html #boot-note）
+    document.body.classList.remove('booting');
   }
-  showView('view-auth');
 })();

@@ -25,6 +25,7 @@ import { Router } from './router.js';
 import { SpeakerMetaStore } from './speaker-meta.js';
 import { DistributionReport } from '../report/distribution.js';
 import { AuthService } from '../portal/auth.js';
+import { createLiveKitToken } from '../rtc/livekit.js';
 import {
   assertIdentityOwnedBy, assertSpeakerOwnedBy, isLoopback,
 } from '../common/identity.js';
@@ -109,6 +110,8 @@ function mapError(e) {
  * @param {string|null} [deps.adminToken] 运维口令（门户启用时 close/manifest/qa/report 须携带
  *   `X-Admin-Token`；未配置则仅允许本机回环访问）
  * @param {import('../upload/store.js').ObjectStore|null} [deps.store] 持久化 manifest / QA（报表重启不丢）
+ * @param {{url: string, apiKey: string, apiSecret: string}|null} [deps.rtc] 会中实时收听（LiveKit）；
+ *   未配置时客户端走 WS 下行收听
  */
 export function createApiServer({
   orchestrator,
@@ -124,6 +127,7 @@ export function createApiServer({
   meetings = null,
   adminToken = null,
   store = null,
+  rtc = null,
 }) {
   // 启动即自检契约，防止常量被误改后带着错误前提运行（方案 §2.1）
   assertConstantsConsistent();
@@ -421,7 +425,18 @@ export function createApiServer({
 
   router.add('GET', '/api/session/:sessionId', (req, res, params) => {
     currentUser(req);
-    sendJson(res, 200, snapshot(requireSession(requireId(params.sessionId, 'sessionId'))));
+    const sessionId = requireId(params.sessionId, 'sessionId');
+    const snap = snapshot(requireSession(sessionId));
+    // 会中界面状态校对：附上每人当前静音态与连接态（客户端定期拉取，补齐丢失的实时事件）
+    if (transport) {
+      const live = new Map(transport.participants(sessionId).map((m) => [m.identity, m]));
+      for (const p of snap.participants) {
+        const m = live.get(p.identity);
+        p.muted = m ? m.muted === true : null;
+        p.connected = !!m;
+      }
+    }
+    sendJson(res, 200, snap);
   });
 
   router.add('POST', '/api/session/:sessionId/join', async (req, res, params) => {
@@ -449,6 +464,31 @@ export function createApiServer({
       state: s.state,
       t0_mono_ms: s.t0MonoMs,
       max_participants: SESSION.MAX_PARTICIPANTS,
+    });
+  });
+
+  // 会中实时收听（WebRTC / LiveKit）令牌：只发给本账号名下、当前在房的录制中参会人
+  router.add('POST', '/api/session/:sessionId/rtc', async (req, res, params) => {
+    const user = currentUser(req);
+    const sessionId = requireId(params.sessionId, 'sessionId');
+    const session = requireSession(sessionId);
+    const body = await readJsonBody(req);
+    const identity = requireId(body.identity, 'identity');
+    if (user) assertIdentityOwnedBy(identity, user.user_id);
+    if (!rtc) {
+      sendJson(res, 200, { enabled: false });
+      return;
+    }
+    if (session.state !== State.RECORDING) throw new HttpError(409, '会议未在录制中');
+    const p = session.participants.get(identity);
+    if (!p || p.leftAtMonoMs !== null) throw new HttpError(403, '当前设备不在会议中');
+    const name = typeof body.name === 'string' ? body.name.slice(0, 32) : '';
+    sendJson(res, 200, {
+      enabled: true,
+      url: rtc.url,
+      token: createLiveKitToken({
+        apiKey: rtc.apiKey, apiSecret: rtc.apiSecret, room: sessionId, identity, name,
+      }),
     });
   });
 

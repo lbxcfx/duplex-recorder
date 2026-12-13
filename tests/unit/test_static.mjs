@@ -151,3 +151,24 @@ test('真实工程挂载：页面 / 客户端模块 / 契约常量均可加载',
     assert.equal(data.status, 404);
   });
 });
+test('静态缓存：private,no-cache + ETag，未变时 304；带版本号的 vendor 库长期缓存', async () => {
+  await withTree(async (root) => {
+    await mkdir(join(root, 'site', 'vendor'), { recursive: true });
+    await writeFile(join(root, 'site', 'vendor', 'lib-1.2.3.umd.js'), 'x');
+    await withStaticServer([{ prefix: '', root: join(root, 'site') }], async (url) => {
+      const r = await fetch(url + '/app.js');
+      assert.equal(r.headers.get('cache-control'), 'private, no-cache', 'private：防止 CDN 改写为长缓存');
+      const etag = r.headers.get('etag');
+      assert.ok(etag);
+      await r.text();
+      const again = await fetch(url + '/app.js', { headers: { 'If-None-Match': etag } });
+      assert.equal(again.status, 304);
+      await writeFile(join(root, 'site', 'app.js'), 'export const x = 22;');   // 内容变化 → ETag 变化
+      const changed = await fetch(url + '/app.js', { headers: { 'If-None-Match': etag } });
+      assert.equal(changed.status, 200);
+      assert.equal(await changed.text(), 'export const x = 22;');
+      const v = await fetch(url + '/vendor/lib-1.2.3.umd.js');
+      assert.equal(v.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    });
+  });
+});

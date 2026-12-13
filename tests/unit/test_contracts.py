@@ -32,9 +32,10 @@ def test_session_constants():
     assert SESSION["ALL_LEFT_GRACE_MS"] == 10000
 
 
-def test_four_audio_processings_all_disabled():
-    """§5.3 四项音频处理必须全关（v2.0 评审 P1 高危项）。"""
-    for key in ("ECHO_CANCELLATION", "NOISE_SUPPRESSION", "AUTO_GAIN_CONTROL", "VOICE_ISOLATION"):
+def test_audio_processing_flags():
+    """回声消除开启（外放可用）；降噪/自动增益/语音隔离关闭（v2.0 评审 P1 高危项）。"""
+    assert CAPTURE["ECHO_CANCELLATION"] is True
+    for key in ("NOISE_SUPPRESSION", "AUTO_GAIN_CONTROL", "VOICE_ISOLATION"):
         assert CAPTURE[key] is False, key
 
 

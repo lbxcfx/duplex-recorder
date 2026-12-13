@@ -126,10 +126,10 @@ test('clampVolume：钳制与非法回退（正常/边界/异常）', () => {
   assert.equal(clampVolume(NaN, 0.5), 0.5);
 });
 
-test('micConstraintsWithDevice：叠加 ideal deviceId 且四项处理保持全关（方案 §5.3）', () => {
+test('micConstraintsWithDevice：叠加 exact deviceId，回声消除开、其余处理关', () => {
   const c = micConstraintsWithDevice(CAPTURE_CONSTRAINTS, 'mic1');
-  assert.deepEqual(c.audio.deviceId, { ideal: 'mic1' });
-  assert.equal(c.audio.echoCancellation, false);
+  assert.deepEqual(c.audio.deviceId, { exact: 'mic1' });
+  assert.equal(c.audio.echoCancellation, true);
   assert.equal(c.audio.noiseSuppression, false);
   assert.equal(c.audio.autoGainControl, false);
   assert.equal(c.audio.voiceIsolation, false);

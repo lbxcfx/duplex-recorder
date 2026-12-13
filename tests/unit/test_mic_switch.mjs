@@ -13,8 +13,8 @@ function rig() {
   const labels = { a: 'USB Mic', b: 'Headset Mic' };
   const mediaDevices = {
     getUserMedia: async (c) => {
-      requests.push(c.audio.deviceId?.ideal ?? null);
-      const id = c.audio.deviceId?.ideal ?? 'a';
+      requests.push(c.audio.deviceId?.exact ?? null);
+      const id = c.audio.deviceId?.exact ?? 'a';
       const track = {
         label: labels[id], stop: () => stopped.push(id),
         getSettings: () => ({ deviceId: id }), addEventListener: () => {},

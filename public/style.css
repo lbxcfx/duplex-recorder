@@ -643,3 +643,15 @@ progress { width: 100%; height: 10px; accent-color: var(--blue); }
 }
 #btn-listen[aria-pressed="false"] .tool-icon { color: #ff6b66; }
 .room-banner { white-space: pre-line; }
+
+/* ── 启动遮罩：脚本未就绪前禁止交互，并给出明确提示（手机慢网下尤为必要） ── */
+.boot-note { display: none; }
+body.booting .boot-note {
+  display: block; position: fixed; left: 50%; top: 12px; transform: translateX(-50%);
+  z-index: 1000; padding: 8px 16px; border-radius: 18px;
+  background: rgba(0, 0, 0, .75); color: #fff; font-size: 14px; white-space: nowrap;
+}
+body.booting button, body.booting input, body.booting select, body.booting a {
+  pointer-events: none;
+}
+body.booting button { opacity: .55; }

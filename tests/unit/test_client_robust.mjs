@@ -618,31 +618,74 @@ test('JitterBuffer：攒够 60ms 才起播；乱序到达按 seq 播放', () => 
   assert.ok(out[320] > 0.19 && out[640] > 0.29);
 });
 
-test('JitterBuffer：迟到帧丢弃、缺帧静音补齐、欠载后重新缓冲', () => {
+test('JitterBuffer：迟到帧丢弃、缺帧用上一帧衰减隐藏、欠载后加深并重新缓冲', () => {
   const jb = new JitterBuffer();
   for (const s of [1, 2, 4]) jb.push(s, frame(1000));
   jb.push(5, frame(1000));
-  const out = drain(jb, 4);            // 1,2,(3 缺→静音),4
-  assert.equal(out[2 * 320], 0);
+  const out = drain(jb, 4);            // 1,2,(3 缺→上一帧×0.5),4
+  assert.ok(Math.abs(out[2 * 320] - (1000 / 32768) * 0.5) < 1e-6, '丢包隐藏：重复上一帧并衰减一半');
   assert.equal(jb.stats.concealed, 1);
   jb.push(2, frame(1000));
   assert.equal(jb.stats.late, 1);
   drain(jb, 1);                        // 5
-  jb.nextSample();                     // 空 → 欠载
+  const before = jb.targetFrames;
+  const v = jb.nextSample();           // 空 → 欠载：先输出隐藏帧平滑过渡
   assert.equal(jb.stats.underruns, 1);
   assert.equal(jb.playing, false);
+  assert.ok(v > 0, '欠载首帧用隐藏帧，不硬切静音');
+  assert.equal(jb.targetFrames, before + 2, '欠载 → 目标深度立即加深 2 帧');
+  drain(jb, 1);
   jb.push(6, frame(1000));
-  assert.equal(jb.nextSample(), 0, '欠载后须重新攒到目标深度');
+  assert.equal(jb.nextSample(), 0, '欠载后须重新攒到（加深后的）目标深度');
 });
 
-test('JitterBuffer：积压超过 200ms 丢最旧帧追回目标延迟；seq 大跳变重置', () => {
+test('JitterBuffer：突发涌入不再丢帧；超过硬上限才丢最旧帧；seq 大跳变重置', () => {
   const jb = new JitterBuffer();
-  for (let s = 0; s <= JITTER.MAX_FRAMES; s += 1) jb.push(s, frame(100));
+  // TCP 重传后一次涌入 1s（50 帧）：旧实现 200ms 即丢；现在全部保留
+  for (let s = 0; s < 50; s += 1) jb.push(s, frame(100));
+  assert.equal(jb.bufferedFrames, 50);
+  assert.equal(jb.stats.dropped, 0);
+  // 超过 目标 + 硬上限 → 丢最旧帧回到目标深度
+  for (let s = 50; s <= JITTER.TARGET_FRAMES + JITTER.MAX_FRAMES; s += 1) jb.push(s, frame(100));
   assert.equal(jb.bufferedFrames, JITTER.TARGET_FRAMES);
   assert.ok(jb.stats.dropped > 0);
   jb.push(100000, frame(100));
   assert.equal(jb.stats.resets, 1);
   assert.equal(jb.bufferedFrames, 1);
+});
+
+test('JitterBuffer：到达抖动大 → 目标深度自适应加深（上限 500ms）；平稳后缓慢回落', () => {
+  const jb = new JitterBuffer();
+  // 每 10 帧一次停顿后集中到达（TCP 重传形态）：到达间隔最大 200ms
+  let t = 0;
+  let underrunsAfterWarmup = 0;
+  for (let s = 0; s < 300; s += 1) {
+    t = s % 10 === 0 ? s * 20 + 300 : Math.max(t, s * 20);
+    jb.push(s, frame(100), t);
+    const u0 = jb.stats.underruns;
+    drain(jb, 1);
+    if (s >= 100) underrunsAfterWarmup += jb.stats.underruns - u0;
+  }
+  assert.ok(jb.targetFrames >= 10, `目标深度须覆盖 200ms 到达间隔，实际 ${jb.targetFrames * 20}ms`);
+  assert.equal(underrunsAfterWarmup, 0, '自适应后不再欠载（不再断续）');
+  assert.ok(jb.targetFrames <= JITTER.MAX_TARGET_FRAMES);
+  const deep = jb.targetFrames;
+  // 平稳到达 6s：逐步回落
+  for (let s = 300; s < 600; s += 1) { jb.push(s, frame(100), s * 20 + 300); drain(jb, 1); }
+  assert.ok(jb.targetFrames < deep, '平稳后目标深度回落');
+});
+
+test('JitterBuffer：积压时跳过静音帧、速率 >1 追赶；不积压时速率为 1', () => {
+  const jb = new JitterBuffer();
+  for (let s = 0; s < 20; s += 1) jb.push(s, frame(s % 2 === 0 ? 0 : 3000));
+  jb.nextSample();
+  assert.ok(jb.stats.skippedSilence > 0, '积压时静音帧被跳过');
+  assert.ok(jb.rate > 1);
+  const jb2 = new JitterBuffer();
+  for (let s = 0; s < 3; s += 1) jb2.push(s, frame(3000));
+  jb2.nextSample();
+  assert.equal(jb2.rate, 1);
+  assert.equal(jb2.stats.skippedSilence, 0);
 });
 
 test('PlaybackMixer：16k→48k 输出、两源相加并限幅、静默源回收', () => {
@@ -661,4 +704,49 @@ test('PlaybackMixer：16k→48k 输出、两源相加并限幅、静默源回收
   assert.deepEqual(mx.sources.sort(), ['a', 'b']);
   for (let k = 0; k < 200; k += 1) mx.render(out, 5000);
   assert.deepEqual(mx.sources, []);
+});
+
+test('WS：reconnectNow 丢弃假死连接并立即重连（不等浏览器 close 握手）；未入会/已关闭时无操作', async () => {
+  const r = wsRig({ script: ['join', 'join'] });
+  await r.sock.connect();
+  const stale = r.sockets[0];
+  r.sock.reconnectNow();
+  assert.equal(stale.onclose, null, '旧连接回调已摘除（迟到的 onclose 不会二次触发重连）');
+  assert.equal(stale.readyState, 3);
+  assert.equal(r.sock.isOpen, false);
+  assert.equal(r.statuses.at(-1).state, 'reconnecting');
+  await r.fire();
+  assert.equal(r.sockets.length, 2);
+  assert.equal(r.sock.isOpen, true);
+  assert.deepEqual(r.joined, [false, true], '重连后按 reconnect 回执处理（刷新成员/同步静音）');
+
+  r.sock.reconnectNow();                   // 正在重连中再次调用：不重复排程
+  r.sock.reconnectNow();
+  assert.equal(r.timers.filter((t) => t.on).length, 1);
+
+  r.sock.close();
+  const before = r.sockets.length;
+  r.sock.reconnectNow();
+  assert.equal(r.sockets.length, before, '已关闭：不再重连');
+});
+
+test('WS：retryNow 网络恢复时跳过退避立即重连；未在重连中时无操作', async () => {
+  const r = wsRig({ script: ['join', 'refuse', 'refuse', 'join', 'join'] });
+  await r.sock.connect();
+  r.sockets[0].serverDrop();
+  await r.fire();
+  await r.fire();                          // 连续失败 → 退避加长
+  const pending = r.timers.filter((t) => t.on);
+  assert.equal(pending.length, 1);
+  const longDelay = pending[0].ms;
+  r.sock.retryNow();
+  assert.equal(pending[0].on, false, '原退避计时器被取消');
+  const now = r.timers.filter((t) => t.on);
+  assert.equal(now.length, 1);
+  assert.ok(now[0].ms < longDelay, `立即重试的等待（${now[0].ms}ms）短于原退避（${longDelay}ms）`);
+  await r.fire();
+  assert.equal(r.sock.isOpen, true);
+  const before = r.timers.length;
+  r.sock.retryNow();                       // 已连上：无操作
+  assert.equal(r.timers.length, before);
 });

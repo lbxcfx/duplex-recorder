@@ -6,7 +6,8 @@
  *   = 20ms @16kHz 单声道。
  *
  * 播放链路与采集链路**完全隔离**（独立 AudioContext），不影响 48k 采集契约；
- * 由于采集关闭了回声消除，收听必须佩戴耳机（界面强提示）。
+ * 采集开启了浏览器回声消除：外放可用，佩戴耳机效果最佳（界面推荐提示）。
+ * 本模块是 WebRTC 收听不可用时的**备用通道**（见 src/client/net/rtc-listen.js）。
  */
 import { hermite } from '../capture/resample.js';
 
@@ -18,10 +19,22 @@ export const DOWNLINK = Object.freeze({
 });
 
 export const JITTER = Object.freeze({
-  /** 起播/重缓冲目标：3 帧 = 60ms */
+  /** 起播/重缓冲的最小目标深度：3 帧 = 60ms（网络平稳时的延迟下限） */
   TARGET_FRAMES: 3,
-  /** 积压超过 10 帧（200ms）→ 丢最旧帧追回到目标延迟 */
-  MAX_FRAMES: 10,
+  /** 自适应目标深度上限：25 帧 = 500ms（跨境 TCP 重传抖动可达数百毫秒） */
+  MAX_TARGET_FRAMES: 25,
+  /** 积压硬上限：超过 目标 + 此值 才丢最旧帧（原 200ms 硬丢 → 卡顿后的整段话被扔掉） */
+  MAX_FRAMES: 50,
+  /** 抖动统计窗口（帧）：最近 3s 的到达延迟 */
+  JITTER_WINDOW_FRAMES: 150,
+  /** 积压超过 目标 + 此值 时开始追赶（跳过静音帧 / 略微加速） */
+  CATCHUP_SLACK_FRAMES: 3,
+  /** 追赶时的播放速率（+5%：人耳几乎察觉不到） */
+  CATCHUP_RATE: 1.05,
+  /** 低于此 RMS 视为静音帧，积压时可直接跳过（无可闻代价） */
+  SILENCE_RMS: 0.003,
+  /** 丢包隐藏：最多重复上一帧的次数（每次衰减一半），之后输出静音 */
+  PLC_MAX_REPEAT: 3,
   /** seq 跳变超过此帧数视为发送端重启，重置缓冲 */
   RESET_GAP_FRAMES: 250,
   /** 源静默超过此时长移除 */
@@ -67,17 +80,28 @@ export function encodeDownlinkFrame(sourceId, seq, pcm) {
 }
 
 /**
- * 单源抖动缓冲（16k 域，按 seq 排序出帧）。
+ * 单源自适应抖动缓冲（16k 域，按 seq 排序出帧）。
+ *
+ * WS 走 TCP：跨境链路丢包会触发重传，帧以"停顿数百毫秒 → 一次涌入"的形态到达。
+ * 旧实现固定 60ms 起播 + 积压 200ms 即丢帧，表现为"断断续续 + 丢字"。本实现：
+ *   1. 目标深度按最近 3s 的到达抖动自适应（p95 − 最小延迟），60–500ms；欠载时立即加深；
+ *   2. 缺帧/欠载用上一帧衰减重复做丢包隐藏，不再硬切静音；
+ *   3. 积压时优先跳过静音帧，其次 +5% 速率追赶；只有超过硬上限才丢最旧帧。
  */
 export class JitterBuffer {
   constructor({
     frameSamples = DOWNLINK.FRAME_SAMPLES,
     targetFrames = JITTER.TARGET_FRAMES,
+    maxTargetFrames = JITTER.MAX_TARGET_FRAMES,
     maxFrames = JITTER.MAX_FRAMES,
+    frameMs = DOWNLINK.FRAME_MS,
   } = {}) {
     this._n = frameSamples;
+    this._minTarget = targetFrames;
+    this._maxTarget = Math.max(targetFrames, maxTargetFrames);
     this._target = targetFrames;
     this._max = maxFrames;
+    this._frameMs = frameMs;
     /** @type {Map<number, Float32Array>} */
     this._frames = new Map();
     /** @type {number|null} 下一个要播放的 seq */
@@ -86,7 +110,15 @@ export class JitterBuffer {
     /** @type {Float32Array|null} */
     this._cur = null;
     this._pos = 0;
-    this.stats = { late: 0, dup: 0, dropped: 0, concealed: 0, underruns: 0, resets: 0 };
+    /** 丢包隐藏：上一帧与已连续重复次数 */
+    this._last = null;
+    this._plcRun = 0;
+    /** 到达延迟样本（ms，arrival − seq×帧长），环形窗口 */
+    this._delays = [];
+    this._pushesSinceAdapt = 0;
+    this.stats = {
+      late: 0, dup: 0, dropped: 0, concealed: 0, underruns: 0, resets: 0, skippedSilence: 0,
+    };
   }
 
   /** @returns {number} 缓冲中的帧数 */
@@ -99,11 +131,23 @@ export class JitterBuffer {
     return this._playing;
   }
 
+  /** @returns {number} 当前目标深度（帧） */
+  get targetFrames() {
+    return this._target;
+  }
+
+  /** @returns {number} 播放速率系数：积压时 >1 追赶，否则 1 */
+  get rate() {
+    return this._playing && this._frames.size > this._target + JITTER.CATCHUP_SLACK_FRAMES
+      ? JITTER.CATCHUP_RATE : 1;
+  }
+
   /**
    * @param {number} seq
    * @param {Int16Array} pcm
+   * @param {number|null} [nowMs] 到达时刻（用于抖动统计；省略则不自适应）
    */
-  push(seq, pcm) {
+  push(seq, pcm, nowMs = null) {
     if (this._nextSeq !== null) {
       const d = seq - this._nextSeq;
       if (d < -JITTER.RESET_GAP_FRAMES || d > JITTER.RESET_GAP_FRAMES) {
@@ -118,14 +162,15 @@ export class JitterBuffer {
       this.stats.dup += 1;
       return;
     }
+    if (nowMs !== null && Number.isFinite(nowMs)) this._observe(seq, nowMs);
     const f = new Float32Array(this._n);
     for (let i = 0; i < this._n; i += 1) f[i] = (pcm[i] ?? 0) / 32768;
     this._frames.set(seq, f);
     if (this._nextSeq === null || (!this._playing && !this._cur && seq < this._nextSeq)) {
       this._nextSeq = seq;
     }
-    // 积压过多（网络突发/时钟漂移）→ 丢最旧帧，追回到目标延迟
-    if (this._frames.size > this._max) {
+    // 硬上限：积压远超目标（长时间断流后一次涌入）→ 丢最旧帧，追回到目标深度
+    if (this._frames.size > this._target + this._max) {
       const keys = [...this._frames.keys()].sort((a, b) => a - b);
       const excess = this._frames.size - this._target;
       for (let i = 0; i < excess; i += 1) {
@@ -138,12 +183,46 @@ export class JitterBuffer {
     }
   }
 
+  /** 记录到达延迟，并每 25 帧重算一次目标深度。 */
+  _observe(seq, nowMs) {
+    this._delays.push(nowMs - seq * this._frameMs);
+    if (this._delays.length > JITTER.JITTER_WINDOW_FRAMES) this._delays.shift();
+    this._pushesSinceAdapt += 1;
+    if (this._pushesSinceAdapt < 25 || this._delays.length < 25) return;
+    this._pushesSinceAdapt = 0;
+    const sorted = [...this._delays].sort((a, b) => a - b);
+    const jitterMs = sorted[Math.floor(sorted.length * 0.95)] - sorted[0];
+    const want = Math.ceil((jitterMs + this._frameMs) / this._frameMs);
+    // 加深立即生效；变浅每次最多 1 帧（慢释放，避免来回抖）
+    const next = want > this._target ? want : Math.max(want, this._target - 1);
+    this._target = Math.min(this._maxTarget, Math.max(this._minTarget, next));
+  }
+
   _reset() {
     this._frames.clear();
     this._nextSeq = null;
     this._playing = false;
     this._cur = null;
     this._pos = 0;
+    this._last = null;
+    this._plcRun = 0;
+  }
+
+  /** 丢包隐藏帧：上一帧按 0.5^k 衰减重复，超过上限输出静音。 */
+  _concealFrame() {
+    this._plcRun += 1;
+    if (!this._last || this._plcRun > JITTER.PLC_MAX_REPEAT) return new Float32Array(this._n);
+    const g = 0.5 ** this._plcRun;
+    const f = new Float32Array(this._n);
+    for (let i = 0; i < this._n; i += 1) f[i] = this._last[i] * g;
+    return f;
+  }
+
+  /** @param {Float32Array} f */
+  static _rms(f) {
+    let acc = 0;
+    for (let i = 0; i < f.length; i += 1) acc += f[i] * f[i];
+    return Math.sqrt(acc / f.length);
   }
 
   /** @returns {number} 下一个 16k 采样（[-1,1]；无数据时 0） */
@@ -154,22 +233,39 @@ export class JitterBuffer {
         this._playing = true;
       }
       if (this._frames.size === 0) {
-        // 欠载：停播并重新缓冲到目标深度
-        this._playing = false;
+        // 欠载：说明目标深度不够 → 立即加深 2 帧；先用隐藏帧平滑过渡，再重新缓冲
         this.stats.underruns += 1;
-        return 0;
-      }
-      const f = this._frames.get(this._nextSeq);
-      if (f) {
-        this._frames.delete(this._nextSeq);
-        this._cur = f;
+        this._target = Math.min(this._maxTarget, this._target + 2);
+        this._playing = false;
+        if (this._last && this._plcRun < JITTER.PLC_MAX_REPEAT) {
+          this._cur = this._concealFrame();
+          this._pos = 0;
+        } else {
+          return 0;
+        }
       } else {
-        // 中间丢帧但后续帧已到：以静音补一帧，不卡住后续
-        this._cur = new Float32Array(this._n);
-        this.stats.concealed += 1;
+        let f = this._frames.get(this._nextSeq);
+        // 积压时跳过静音帧追赶（无可闻代价）
+        while (f && this._frames.size > this._target + JITTER.CATCHUP_SLACK_FRAMES
+          && JitterBuffer._rms(f) < JITTER.SILENCE_RMS && this._frames.has(this._nextSeq + 1)) {
+          this._frames.delete(this._nextSeq);
+          this.stats.skippedSilence += 1;
+          this._nextSeq += 1;
+          f = this._frames.get(this._nextSeq);
+        }
+        if (f) {
+          this._frames.delete(this._nextSeq);
+          this._cur = f;
+          this._last = f;
+          this._plcRun = 0;
+        } else {
+          // 中间丢帧但后续帧已到：丢包隐藏补一帧，不卡住后续
+          this._cur = this._concealFrame();
+          this.stats.concealed += 1;
+        }
+        this._nextSeq += 1;
+        this._pos = 0;
       }
-      this._nextSeq += 1;
-      this._pos = 0;
     }
     const v = this._cur[this._pos];
     this._pos += 1;
@@ -215,7 +311,7 @@ export class PlaybackMixer {
       this._sources.set(sourceId, s);
     }
     s.lastMs = nowMs;
-    s.jb.push(seq, pcm);
+    s.jb.push(seq, pcm, nowMs);
   }
 
   /**
@@ -231,13 +327,14 @@ export class PlaybackMixer {
         continue;
       }
       const h = s.h;
+      const step = this._step * s.jb.rate;   // 积压时略微加速追赶
       for (let i = 0; i < out.length; i += 1) {
         while (s.frac >= 1) {
           h[0] = h[1]; h[1] = h[2]; h[2] = h[3]; h[3] = s.jb.nextSample();
           s.frac -= 1;
         }
         out[i] += hermite(h[0], h[1], h[2], h[3], s.frac);
-        s.frac += this._step;
+        s.frac += step;
       }
     }
     for (let i = 0; i < out.length; i += 1) {

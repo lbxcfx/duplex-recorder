@@ -7,7 +7,7 @@
  *      → 输出音量滑杆；停止即静音并释放。
  *   ② 麦克风检测：选择输入设备 → 实时采集显示输入等级条 → 输入音量滑杆
  *      （GainNode 增益，**仅作用于等级显示与测试监听，不改变落盘数据**——
- *      正式采集链路四项处理全关的约束不变，方案 §5.3）。
+ *      正式采集链路的音频处理约束不变：回声消除开、其余三项关）。
  *
  * 纯逻辑部分（电平计算 / 测试音合成 / 设备表整理 / 音量钳制）不依赖 DOM
  * 与 WebAudio，可在 Node 单测；浏览器接线在 public/app.js。
@@ -435,11 +435,11 @@ export function prejoinGate({ heardVoice, speakerConfirmed }) {
 }
 
 /**
- * 构造 getUserMedia 音频约束：在契约"四项处理全关"基础上叠加所选设备。
+ * 构造 getUserMedia 音频约束：在契约约束（回声消除开、其余处理关）基础上叠加所选设备。
  *
- * 注意：deviceId 用 exact 会在设备拔出时直接抛 OverconstrainedError，
- * 这里用 ideal —— 设备失效时回退系统默认，由等级条"无信号"暴露问题，
- * 而不是把用户挡在门外（正式采集时设备异常另有 overflow/失败路径）。
+ * deviceId 用 exact：ideal 会被浏览器与其余 ideal 约束一起打分，可能打开
+ * 用户没选的设备（见 capture.js openMicStream）。设备拔出时的回退由
+ * openMicStream 负责。
  *
  * @param {object} baseConstraints CAPTURE_CONSTRAINTS
  * @param {string|null} [deviceId]
@@ -447,7 +447,7 @@ export function prejoinGate({ heardVoice, speakerConfirmed }) {
  */
 export function micConstraintsWithDevice(baseConstraints, deviceId = null) {
   const audio = { ...baseConstraints };
-  if (deviceId) audio.deviceId = { ideal: deviceId };
+  if (deviceId) audio.deviceId = { exact: deviceId };
   return { audio };
 }
 

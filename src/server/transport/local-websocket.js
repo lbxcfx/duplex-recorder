@@ -483,6 +483,32 @@ export class LocalWebSocketTransport extends EventEmitter {
     const ws = new WsConnection(socket);
     if (head && head.length > 0) ws._onData(head);
 
+    // 接管：同一真人身份重连时旧连接仍在（弱网下旧 TCP 连接"假死"，服务端要 30s 才判离）。
+    // 身份已由令牌校验归属本账号，直接把成员切到新连接，不经离会/入会（不影响在线人数统计）。
+    // 仅在门户鉴权启用时接管（identity 已经令牌证明归属本人）；免鉴权部署仍按 409 拒绝，防冒用。
+    const existing = this._rooms.get(params.session)?.members.get(params.identity);
+    if (this._auth && existing && existing.kind === 'standard' && params.kind === 'standard') {
+      const room = this._rooms.get(params.session);
+      const old = existing.ws;
+      existing.ws = ws;
+      existing.listen = params.listen;
+      if (params.displayName) existing.displayName = params.displayName;
+      this._attach(ws, room, existing);
+      try { old?.close(4000, 'replaced'); } catch { /* 旧连接已断 */ }
+      const session = this._orchestrator.get(params.session);
+      ws.sendText(JSON.stringify({
+        t: 'joined',
+        identity: existing.identity,
+        room: room.roomId,
+        speaker_id: existing.speakerId,
+        t0_mono_ms: session.t0MonoMs,
+        max_participants: SESSION.MAX_PARTICIPANTS,
+      }));
+      // 他人借此刷新成员列表（接管期间可能错过的状态由客户端定期校对补齐）
+      this._broadcastExcept(room, existing.identity, { t: 'peer-joined', identity: existing.identity });
+      return;
+    }
+
     // 入房失败也要把连接接上，以便把错误回给客户端
     this.join(params.session, params.identity, params.kind, {
       speakerId: params.speaker, displayName: params.displayName ?? null, listen: params.listen,
@@ -577,6 +603,8 @@ export class LocalWebSocketTransport extends EventEmitter {
     });
 
     ws.on('close', () => {
+      // 已被同一身份的新连接接管（见 handleUpgrade 的"接管"分支）：旧连接关闭不算离会
+      if (member.ws !== ws) return;
       this._removeMember(room, member);
     });
 
@@ -627,6 +655,11 @@ export class LocalWebSocketTransport extends EventEmitter {
     }
     if (t === 'ping') {
       ws.sendText(JSON.stringify({ t: 'pong' }));
+      return;
+    }
+    if (t === 'listen') {
+      // 收听通道切换：客户端改走 WebRTC 收听时关闭 WS 下行（省带宽），回退时再打开
+      if (member.kind === 'standard') member.listen = msg.on === true;
       return;
     }
     ws.sendText(JSON.stringify({ t: 'error', status: 400, message: `未知控制消息：${String(t)}` }));

@@ -89,7 +89,10 @@ def assert_constants_consistent() -> bool:
         problems.append("RECORDER.MAX_SAMPLES_PER_PART 必须是 LIVE_FRAME_SAMPLES 的整数倍")
     if MUTE["STOP_MIC_TRACK_ON_MUTE"] is not False:
         problems.append("STOP_MIC_TRACK_ON_MUTE 必须为 False（方案 v3.0 §3.2 / H1）")
-    for key in ("ECHO_CANCELLATION", "NOISE_SUPPRESSION", "AUTO_GAIN_CONTROL", "VOICE_ISOLATION"):
+    # 回声消除开启（外放/耳机均可入会）；其余三项保持关闭（尽量保留原始音质）
+    if CAPTURE["ECHO_CANCELLATION"] is not True:
+        problems.append("CAPTURE.ECHO_CANCELLATION 必须为 True（支持外放入会）")
+    for key in ("NOISE_SUPPRESSION", "AUTO_GAIN_CONTROL", "VOICE_ISOLATION"):
         if CAPTURE[key] is not False:
             problems.append(f"CAPTURE.{key} 必须为 False（方案 §5.3）")
     if HEAL["BLOCK_RATIO"] <= HEAL["WARN_RATIO"] or HEAL["BLOCK_SEC"] <= HEAL["WARN_SEC"]:

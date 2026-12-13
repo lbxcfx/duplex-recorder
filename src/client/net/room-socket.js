@@ -252,6 +252,38 @@ export class RoomSocket {
     }
   }
 
+  /**
+   * 连接假死（弱网下 TCP 半开：看似 open，实际收发都已停滞）：丢弃当前连接并立即重连。
+   * 不等浏览器的 close 握手（假死连接上 onclose 可能迟迟不触发）。服务端对同一身份的
+   * 新连接做"接管"，无需等旧连接超时。
+   */
+  reconnectNow() {
+    if (this._closed || this._reconnectTimer || !this._joined) return;
+    const ws = this._ws;
+    if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      try { ws.close(4001, 'stale'); } catch { /* 已关闭 */ }
+    }
+    this._ws = null;
+    this._joined = false;
+    this._attempt = 0;
+    this._scheduleReconnect();
+  }
+
+  /**
+   * 网络恢复（浏览器 online 事件，如 Windows 切换 Wi-Fi 后）：正在退避等待重连时
+   * 不再等计时器（断网越久退避越长，最长 10s），立即发起下一次重连。
+   */
+  retryNow() {
+    if (this._closed || !this._reconnectTimer) return;
+    this._clearTimer(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this._attempt = 0;
+    this._scheduleReconnect();
+  }
+
   /** 永久关闭（不再重连）。服务端据此记录离场。 */
   close() {
     this._closed = true;

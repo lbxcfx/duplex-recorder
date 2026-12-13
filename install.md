@@ -353,11 +353,66 @@ nginx -t && systemctl reload nginx
 ufw allow 22/tcp
 ufw allow 80/tcp
 ufw allow 443/tcp
+ufw allow 7881/tcp    # WebRTC 媒体（TCP 回退）
+ufw allow 7882/udp    # WebRTC 媒体（UDP，首选）
 ufw enable
-ufw status            # 8080 不应出现在放行列表
+ufw status            # 8080 / 7880 不应出现在放行列表
 ```
 
-云服务器还要在**安全组**里放行 80/443，并确认 8080 **没有**对公网放行。
+云服务器还要在**安全组**里放行 80/443、**TCP 7881、UDP 7882**，并确认 8080、7880 **没有**对公网放行。
+7881/7882 未放行时会中实时通话会自动回退到 WS 备用通道（能用，但跨境网络下容易断续）。
+
+### 6.4 WebRTC 实时通话（LiveKit SFU）
+
+会中"听到对方"走 WebRTC（Opus / UDP，浏览器自带抗丢包与自适应抖动缓冲），**录音链路不经过这里**
+（本地 48k 分片与 WS 上行参考轨均不变）。LiveKit 不可用时客户端自动回退 WS 下行收听。
+
+```bash
+curl -sSL https://get.livekit.io | bash          # 安装到 /usr/local/bin/livekit-server
+```
+
+`/etc/livekit.yaml`（`<公网IP>` 填服务器公网 IP；API Key/Secret 用随机串）：
+
+```yaml
+port: 7880                 # 信令，只监听本机，由 Nginx 的 /rtc 反代
+bind_addresses: [127.0.0.1]
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  node_ip: <公网IP>
+  use_external_ip: false
+keys:
+  <API_KEY>: <API_SECRET>
+room:
+  empty_timeout: 300
+  max_participants: 17
+```
+
+`/etc/systemd/system/livekit.service` 以 `livekit-server --config /etc/livekit.yaml` 启动（`Restart=always`）。
+另建 `/etc/sysctl.d/90-livekit.conf`：`net.core.rmem_max=5000000`、`net.core.wmem_max=5000000`。
+
+`/etc/duplex-recorder/env` 追加（三项缺一即不启用 WebRTC）：
+
+```ini
+LIVEKIT_URL=wss://<你的域名>
+LIVEKIT_API_KEY=<API_KEY>
+LIVEKIT_API_SECRET=<API_SECRET>
+```
+
+Nginx 站点（443 server 块内）追加信令反代：
+
+```nginx
+location ^~ /rtc {
+    proxy_pass http://127.0.0.1:7880;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;
+    proxy_read_timeout 3600s;
+    proxy_buffering off;
+}
+```
+
+验证：`curl -s https://<你的域名>/rtc/validate` 返回 `no permissions to access the room` 即信令可达；
+会中把鼠标悬停在网络指示上，提示"实时通话：WebRTC"即已生效（"备用通道"表示回退到了 WS）。
 
 ---
 
@@ -377,10 +432,10 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "X-Admin-Token: <ADMIN_TOKEN>" https
 curl -m 5 http://<服务器公网IP>:8080/health          # 应超时或被拒绝
 ```
 
-7.4 **真机全流程**（至少一次，时长 ≥ 5 分钟，因为流水线把 < 5 分钟的会话判为作废）：
+7.4 **真机全流程**（至少一次；流水线不设最短时长限制，短会话也会正常交付）：
 
 1. 电脑浏览器（Chrome / Edge）打开 `https://<你的域名>`，注册 → 预定会议 → 入会。会前检测：对麦克风说话，等级条会跳动；测试扬声器后勾选确认。
-2. 手机浏览器打开同一域名，用会议号加入。两端都**戴耳机**（浏览器回声消除按契约关闭）。
+2. 手机浏览器打开同一域名，用会议号加入。推荐两端**戴耳机**；外放也可以（浏览器回声消除已开启），但请调低扬声器音量。
 3. 会中检查：
    - 说话时工具栏话筒里的绿色在跳，对方头像出现绿圈；
    - 点"静音"后话筒变红并带斜杠；
@@ -464,7 +519,7 @@ for m in "$STORE_ROOT"/manifests/*.json; do
     echo "交付完成：$sid"
   else
     rc=$?
-    # 退出码 2 = 质量门禁阻断（如会话 < 5 分钟、无法自愈的大段缺失），结果确定，不再重试
+    # 退出码 2 = 质量门禁阻断（如无法自愈的大段缺失），结果确定，不再重试
     # 退出码 1 = 输入错误（读 manifest 失败、MD5 不符等），保留下次重试并告警
     [ "$rc" -eq 2 ] && touch "$STATE/$sid.blocked"
     echo "流水线失败（rc=$rc）：$sid，详见 $STATE/$sid.json" >&2
@@ -651,7 +706,7 @@ systemctl restart duplex-recorder
 | 预写日志为同步整文件写 | 会议很多时，每次进出房 / 元数据更新都重写整个文件 | 单机几十场并发内可接受；更大规模需改为数据库 |
 | 注册接口无服务端限流 | 可被批量注册 | 已在 Nginx 限流（6.2 节） |
 | 前端无录音同意页 | 合规风险 | 上线前补齐（第 2 节） |
-| 浏览器回声消除关闭 | 不戴耳机会产生回声与串音，串音超标的场次会被流水线拦截 | 入会页已提示"必须佩戴耳机"；组织方须提前告知 |
+| 外放时的残余回声 | 回声消除已开启，但外放音量过大或设备较差时仍可能有残余串音，串音超标的场次会被流水线拦截 | 入会页推荐佩戴耳机；外放时调低音量 |
 | 会中可切换麦克风 | 同一分轨前后音色可能不同 | 切换时刻记入 manifest 与标注并告警，质检时重点复核 |
 
 ---
@@ -663,9 +718,9 @@ systemctl restart duplex-recorder
 | 页面提示无法使用麦克风 | 是否 HTTPS 访问；浏览器地址栏的麦克风权限；手机微信内置浏览器可能不支持，改用系统浏览器 |
 | 入会后一直"连接中" | WebSocket 被拦截：检查 Nginx 的 `/api/ws` 配置（Upgrade 头）；浏览器开发者工具 Network → WS 看握手状态码 |
 | 分片上传失败 413 | Nginx `client_max_body_size` 小于 4m |
-| 听不到对方 | 对方是否开麦；本端"收听"是否为开；双方是否戴耳机；看 `/api/ws` 是否在收消息 |
+| 听不到对方 | 对方是否开麦；本端"收听"是否为开；外放时音量是否过大；看 `/api/ws` 是否在收消息 |
 | 会议结束后迟迟没有 manifest | 有人还没上传完（会议列表显示"上传中"）。全员上传齐备后自动关房；超过 24 小时由第 8 节脚本按超时处理 |
 | 运维接口返回 403 | 请求头 `X-Admin-Token` 与 env 中 `ADMIN_TOKEN` 不一致 |
-| 流水线 `blocked_stage: layer3` | 多为会话 < 5 分钟、串音超标或无法自愈的缺失，见 `<sid>.json` 的 `problems` |
+| 流水线 `blocked_stage: layer3` | 多为串音超标或无法自愈的缺失，见 `<sid>.json` 的 `problems` |
 | 流水线 `OSError: [Errno 19] No such device` | 旧版本在不支持 mmap 的网络盘上会触发，v3.1 已修复；确认 `app` 软链接指向新版本 |
 | 服务反复重启 | `journalctl -u duplex-recorder -n 200`；`STORE_ROOT` 权限（须属 duplex 用户）；磁盘是否已满 |

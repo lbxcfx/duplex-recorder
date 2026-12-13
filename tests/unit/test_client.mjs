@@ -15,7 +15,7 @@ import {
 import {
   WORKLET_MSG, WORKLET_QUANTUM_SAMPLES,
 } from '../../src/client/capture/worklet-protocol.js';
-import { CaptureEngine, CAPTURE_CONSTRAINTS } from '../../src/client/capture/capture.js';
+import { CaptureEngine, CAPTURE_CONSTRAINTS, openMicStream } from '../../src/client/capture/capture.js';
 import { md5Hex } from '../../src/client/chunker/md5.js';
 import { InMemoryChunkStore, chunkKey } from '../../src/client/chunker/store.js';
 import { ChunkAssembler, ChunkBuffer } from '../../src/client/chunker/buffer.js';
@@ -183,8 +183,8 @@ function captureRig(over = {}) {
   };
 }
 
-test('§5.3 采集约束：四项音频处理全关，取值来自契约层', () => {
-  assert.equal(CAPTURE_CONSTRAINTS.echoCancellation, false);
+test('采集约束：回声消除开、其余三项关，取值来自契约层', () => {
+  assert.equal(CAPTURE_CONSTRAINTS.echoCancellation, true);
   assert.equal(CAPTURE_CONSTRAINTS.noiseSuppression, false);
   assert.equal(CAPTURE_CONSTRAINTS.autoGainControl, false);
   assert.equal(CAPTURE_CONSTRAINTS.voiceIsolation, false);
@@ -192,17 +192,18 @@ test('§5.3 采集约束：四项音频处理全关，取值来自契约层', ()
   assert.equal(CAPTURE_CONSTRAINTS.sampleRate, 48000);
   assert.equal(CAPTURE_CONSTRAINTS.sampleRate, CAPTURE.SAMPLE_RATE);
   assert.equal(CAPTURE_CONSTRAINTS.voiceIsolation, CAPTURE.VOICE_ISOLATION);
-  // 契约自检已保证四项为 false；此处再确认未被本模块改写
+  // 契约自检已保证取值；此处再确认未被本模块改写
   assert.deepEqual(
     [CAPTURE.ECHO_CANCELLATION, CAPTURE.NOISE_SUPPRESSION, CAPTURE.AUTO_GAIN_CONTROL, CAPTURE.VOICE_ISOLATION],
-    [false, false, false, false],
+    [true, false, false, false],
   );
 });
 
 test('§3.2 start()：按约束申请麦克风并加载 worklet', async () => {
   const rig = captureRig();
   await rig.engine.start();
-  assert.equal(rig.getConstraints().audio, CAPTURE_CONSTRAINTS);
+  // 未指定设备 → exact 打开系统默认（不交给浏览器"择优"挑设备），其余约束即契约约束
+  assert.deepEqual(rig.getConstraints().audio, { ...CAPTURE_CONSTRAINTS, deviceId: { exact: 'default' } });
   assert.deepEqual(rig.added, ['/worklet.js']);
   assert.equal(rig.nodes.length, 1);
   assert.equal(rig.nodes[0].name, 'duplex-capture');
@@ -255,12 +256,12 @@ test('§3.2 全程未闭麦直接 stop：分段按音频时钟末端封口（不
   assert.equal(rig.engine.openSegment, null);
 });
 
-test('设备自测联动：deviceId 以 ideal 约束透传，四项处理仍全关', async () => {
+test('设备自测联动：deviceId 以 exact 约束透传（ideal 会被浏览器换成别的设备），回声消除开、其余处理关', async () => {
   const rig = captureRig({ deviceId: 'mic-42' });
   await rig.engine.start();
   const audio = rig.getConstraints().audio;
-  assert.deepEqual(audio.deviceId, { ideal: 'mic-42' });
-  assert.equal(audio.echoCancellation, false);
+  assert.deepEqual(audio.deviceId, { exact: 'mic-42' });
+  assert.equal(audio.echoCancellation, true);
   assert.equal(audio.noiseSuppression, false);
   assert.equal(audio.autoGainControl, false);
   assert.equal(audio.voiceIsolation, false);
@@ -1570,4 +1571,68 @@ test('§3.2 闭麦→开麦→再录：分段声明区间之和严格等于写�
     }
     assert.equal(idx.at(-1) + QUANTUM, seg.audioSampleIndexEnd, '段尾对齐');
   }
+});
+
+// ── openMicStream：exact 打开所选设备；设备不存在才回退（回归：ideal 被 Chrome 换成 ToDesk 虚拟声卡） ──
+
+function fakeDevices(present, failName = 'OverconstrainedError') {
+  const calls = [];
+  return {
+    calls,
+    getUserMedia: async ({ audio }) => {
+      const want = audio.deviceId?.exact ?? null;
+      calls.push(want);
+      if (want !== null && !present.includes(want)) {
+        throw Object.assign(new Error('no device'), { name: failName });
+      }
+      return { opened: want ?? 'browser-choice' };
+    },
+  };
+}
+
+test('openMicStream：所选设备存在 → 以 exact 打开该设备，不再尝试其他', async () => {
+  const md = fakeDevices(['mic-real', 'default']);
+  const s = await openMicStream(md, 'mic-real');
+  assert.equal(s.opened, 'mic-real');
+  assert.deepEqual(md.calls, ['mic-real']);
+});
+
+test('openMicStream：所选设备被拔出 → 回退系统默认 default', async () => {
+  const md = fakeDevices(['default']);
+  const s = await openMicStream(md, 'mic-gone');
+  assert.equal(s.opened, 'default');
+  assert.deepEqual(md.calls, ['mic-gone', 'default']);
+});
+
+test('openMicStream：无 default（Firefox/Safari）→ 最后不带 deviceId 打开', async () => {
+  const md = fakeDevices([], 'NotFoundError');
+  const s = await openMicStream(md, 'mic-gone');
+  assert.equal(s.opened, 'browser-choice');
+  assert.deepEqual(md.calls, ['mic-gone', 'default', null]);
+});
+
+test('openMicStream：权限被拒不回退，原样抛出', async () => {
+  const md = {
+    calls: 0,
+    getUserMedia: async () => { md.calls += 1; throw Object.assign(new Error('denied'), { name: 'NotAllowedError' }); },
+  };
+  await assert.rejects(openMicStream(md, 'mic-real'), { name: 'NotAllowedError' });
+  assert.equal(md.calls, 1);
+});
+
+test('openMicStream：约束保持契约（回声消除开、其余处理关）', async () => {
+  let got;
+  await openMicStream({ getUserMedia: async ({ audio }) => { got = audio; return {}; } }, 'mic-1');
+  assert.equal(got.echoCancellation, true);
+  assert.equal(got.noiseSuppression, false);
+  assert.equal(got.autoGainControl, false);
+  assert.equal(got.voiceIsolation, false);
+  assert.deepEqual(got.deviceId, { exact: 'mic-1' });
+});
+
+// ── 页面加载：index.html 的 modulepreload 清单必须覆盖 app.js 的全部静态依赖 ──
+test('index.html modulepreload 清单是最新的（新增/删除模块后须重跑 scripts/gen-modulepreload.mjs）', async () => {
+  const { isUpToDate, moduleGraph } = await import('../../scripts/gen-modulepreload.mjs');
+  assert.ok(moduleGraph().includes('/contracts/index.js'));
+  assert.ok(isUpToDate(), '请运行 node scripts/gen-modulepreload.mjs');
 });

@@ -134,10 +134,24 @@ export class StaticFileService {
     }
 
     const type = MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream';
+    // 可缓存但每次校验（no-cache + ETag）：文件未变时回 304，手机重复打开页面
+    // 不必重新下载全部模块；部署更新后 ETag 变化，立即生效（不会用到旧代码）。
+    const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    // 文件名带版本号的第三方库（public/vendor/*-x.y.z.*）内容永不变：长期缓存
+    const immutable = /[\\/]vendor[\\/][^\\/]+-\d+\.\d+\.\d+[^\\/]*$/.test(abs);
+    const cacheControl = immutable ? 'public, max-age=31536000, immutable' : 'private, no-cache';
+    const inm = req.headers['if-none-match'];
+    if (inm && inm.split(/\s*,\s*/).includes(etag)) {
+      res.writeHead(304, { ETag: etag, 'Cache-Control': cacheControl });
+      res.end();
+      return true;
+    }
     res.writeHead(200, {
       'Content-Type': type,
       'Content-Length': st.size,
-      'Cache-Control': 'no-store',
+      // private：不让 Cloudflare 把浏览器缓存改写成 4 小时（否则发布后用户拿到旧代码）
+      'Cache-Control': cacheControl,
+      ETag: etag,
     });
     if (req.method === 'HEAD') {
       res.end();

@@ -26,8 +26,8 @@ test('§3.1 时间轴常量：45 分钟硬上限、15+2 名额', () => {
   assert.equal(SESSION.ALL_LEFT_GRACE_MS, 10000, '全员离开 10s 宽限');
 });
 
-test('§5.3 四项音频处理必须全关（含 voiceIsolation）', () => {
-  assert.equal(CAPTURE.ECHO_CANCELLATION, false);
+test('采集处理：回声消除开启（外放可用），降噪/自动增益/语音隔离关闭', () => {
+  assert.equal(CAPTURE.ECHO_CANCELLATION, true);
   assert.equal(CAPTURE.NOISE_SUPPRESSION, false);
   assert.equal(CAPTURE.AUTO_GAIN_CONTROL, false);
   assert.equal(CAPTURE.VOICE_ISOLATION, false, 'v2.0 评审 P1 高危项');

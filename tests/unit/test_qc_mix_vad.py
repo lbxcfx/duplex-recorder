@@ -166,9 +166,9 @@ def test_valid_speaker_60s():
 
 
 def test_session_relative_gate():
-    """§3.4.3 ①（L-c）：D≥15min 且占比<25% 拦截；D<5min 作废。"""
-    ok, _ = is_valid_session(200_000, [10.0], 2)   # 3.3min → 作废
-    assert ok is False
+    """§3.4.3 ①（L-c）：D≥15min 且占比<25% 拦截；无最短时长限制（SESSION.MIN_SEC=0）。"""
+    ok, _ = is_valid_session(200_000, [10.0], 2)   # 3.3min：不设最短时长，放行
+    assert ok is True
     ok, _ = is_valid_session(1_000_000, [400.0, 400.0], 2)  # 16.7min 占比 40%
     assert ok is True
     ok, reason = is_valid_session(1_000_000, [100.0, 100.0], 2)  # 占比 10%

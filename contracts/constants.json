@@ -53,7 +53,7 @@
   },
 
   "CAPTURE": {
-    "ECHO_CANCELLATION": false,
+    "ECHO_CANCELLATION": true,
     "NOISE_SUPPRESSION": false,
     "AUTO_GAIN_CONTROL": false,
     "VOICE_ISOLATION": false,

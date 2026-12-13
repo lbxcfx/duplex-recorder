@@ -7,6 +7,7 @@
  *      验证线协议（joined / peer-* / state / t-end / mute）与媒体帧落盘。
  */
 import test from 'node:test';
+import { AuthService } from '../../src/server/portal/auth.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 
@@ -777,4 +778,91 @@ test('MediaTransport：setMuted / publish 对未知成员抛 404', async () => {
       /不在房间内/,
     );
   });
+});
+
+test('WS：listen 控制消息开关下行（改走 WebRTC 收听时关闭，回退时恢复）', async () => {
+  await withTransport(async ({ url, wsUrl }) => {
+    await boot(url);
+    const a = connect(wsUrl, 'session=s1&identity=u1&kind=standard&speaker=spk01');
+    await a.waitFor('joined');
+    const b = connect(wsUrl, 'session=s1&identity=u2&kind=standard&speaker=spk02');
+    await b.waitFor('joined');
+    const bins = () => b.msgs.filter((m) => m.t === '__binary__').length;
+    const sendA = (seq) => {
+      a.send({ t: 'audio', seq, rtp_ts: seq * FRAME, samples: FRAME, plc: false });
+      a.sendBin(pcmFrame());
+    };
+
+    sendA(0);
+    await until(() => bins() === 1);
+
+    b.send({ t: 'listen', on: false });
+    await new Promise((r) => setTimeout(r, 50));
+    sendA(1);
+    sendA(2);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(bins(), 1, '关闭后不再下行');
+
+    b.send({ t: 'listen', on: true });
+    await new Promise((r) => setTimeout(r, 50));
+    sendA(3);
+    await until(() => bins() === 2);
+    a.ws.close();
+    b.ws.close();
+  });
+});
+
+test('WS：同一身份重连接管旧连接（弱网假死不必等 30s 判离）；不算离会；静音态保留', async () => {
+  // 接管只在门户鉴权启用时生效：identity 已由令牌证明归属本人
+  const clock = new FakeClock(0);
+  const store = new InMemoryObjectStore();
+  const orchestrator = new SessionOrchestrator({ clock });
+  const auth = new AuthService();
+  const reg = (u) => auth.register({
+    username: u, password: 'abc12345', displayName: u, gender: 'female', ageGroup: '18-30', language: 'de', environment: 'indoor',
+  });
+  reg('alice'); reg('bob');
+  const ta = auth.login('alice', 'abc12345');
+  const tb = auth.login('bob', 'abc12345');
+  const ids = (u) => {
+    const num = u.user.user_id.replace(/^usr_/, '');
+    return `identity=u_${u.user.user_id}_d_1&speaker=spk_${num}_d_1&token=${u.token}`;
+  };
+  const transport = new LocalWebSocketTransport({ orchestrator, recorders: new RecorderRegistry({ store, clock }), clock, logger: silentLogger, auth });
+  const api = createApiServer({
+    orchestrator, uploads: new ChunkUploadService({ store }), transport, logger: silentLogger,
+  });
+  const { url } = await api.listen(0, '127.0.0.1');
+  const wsUrl = url.replace('http://', 'ws://');
+  try {
+    await boot(url);
+    const idB = `u_${tb.user.user_id}_d_1`;
+    const a = connect(wsUrl, `session=s1&kind=standard&${ids(ta)}`);
+    await a.waitFor('joined');
+    const b = connect(wsUrl, `session=s1&kind=standard&${ids(tb)}`);
+    await b.waitFor('joined');
+    b.send({ t: 'mute' });
+    await a.waitFor('track-muted');
+
+    const b2 = connect(wsUrl, `session=s1&kind=standard&${ids(tb)}`);
+    const j = await b2.waitFor('joined');
+    assert.equal(j.identity, idB);
+    assert.equal(await b.closed, 4000, '旧连接以 4000 replaced 关闭');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(a.msgs.filter((m) => m.t === 'peer-left').length, 0, '接管不广播离会');
+
+    const snap = await (await fetch(`${url}/api/session/s1`)).json();
+    const p2 = snap.participants.find((p) => p.identity === idB);
+    assert.equal(p2.left_at_mono_ms, null, '编排器中仍在会');
+    assert.equal(p2.muted, true, '快照带静音态');
+    assert.equal(p2.connected, true);
+
+    b2.send({ t: 'unmute' });
+    await a.waitFor('track-unmuted');
+    a.ws.close();
+    b2.ws.close();
+  } finally {
+    await transport.dispose();
+    await api.close();
+  }
 });

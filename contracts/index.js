@@ -107,9 +107,13 @@ export function assertConstantsConsistent() {
   if (MUTE.STOP_MIC_TRACK_ON_MUTE !== false) {
     problems.push('STOP_MIC_TRACK_ON_MUTE 必须为 false（方案 v3.0 §3.2 / H1）');
   }
-  if (CAPTURE.VOICE_ISOLATION !== false || CAPTURE.ECHO_CANCELLATION !== false
+  // 回声消除开启（外放/耳机均可入会）；降噪/自动增益/语音隔离保持关闭（尽量保留原始音质）
+  if (CAPTURE.ECHO_CANCELLATION !== true) {
+    problems.push('ECHO_CANCELLATION 必须为 true（支持外放入会）');
+  }
+  if (CAPTURE.VOICE_ISOLATION !== false
       || CAPTURE.NOISE_SUPPRESSION !== false || CAPTURE.AUTO_GAIN_CONTROL !== false) {
-    problems.push('四项音频处理必须全部关闭（方案 §5.3）');
+    problems.push('降噪/自动增益/语音隔离必须关闭（方案 §5.3）');
   }
   if (HEAL.BLOCK_RATIO <= HEAL.WARN_RATIO || HEAL.BLOCK_SEC <= HEAL.WARN_SEC) {
     problems.push('HEAL 阻断门槛必须严格大于告警门槛');

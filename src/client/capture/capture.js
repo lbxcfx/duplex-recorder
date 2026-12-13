@@ -2,7 +2,7 @@
  * M8 采集引擎：AudioWorklet 采集 + 闭麦分段 + 媒体帧组装。
  *
  * 方案 §3.2 / §5.3：
- *   - 四项音频处理（回声消除/降噪/自动增益/语音隔离）**全部关闭**
+ *   - 回声消除**开启**（耳机/外放均可入会）；降噪/自动增益/语音隔离**关闭**
  *   - `stopMicTrackOnMute: false`：闭麦不释放底层轨道 → 开麦零延迟、零 getUserMedia、采样率恒定
  *   - 闭麦边界以 worklet 回报的 `audio_sample_index` 为**权威**，`click_mono_ms` 仅诊断用
  *   - 闭麦不录、不传：闭麦期间既不产出本地分片，也**不上行**整帧闭麦的媒体帧
@@ -22,7 +22,7 @@ import { WORKLET_MSG } from './worklet-protocol.js';
 import { Decimator3, DECIMATION_FACTOR } from './decimate.js';
 
 /**
- * getUserMedia 约束：四项处理必须全关（方案 §5.3）。
+ * getUserMedia 约束：回声消除开，降噪/自动增益/语音隔离关。
  * 取值来自契约层，禁止在此硬编码。
  */
 export const CAPTURE_CONSTRAINTS = Object.freeze({
@@ -33,6 +33,39 @@ export const CAPTURE_CONSTRAINTS = Object.freeze({
   channelCount: CAPTURE.CHANNEL_COUNT,
   sampleRate: CAPTURE.SAMPLE_RATE,
 });
+
+/**
+ * 按指定设备打开麦克风。
+ *
+ * deviceId 必须用 **exact**：用 ideal 时浏览器会把它与其余 ideal 约束
+ * （channelCount/sampleRate/回声消除）一起打分，可能"择优"打开另一个设备
+ * （回归：Windows 上用户选了真实麦克风阵列，Chrome 却打开了残留的
+ * ToDesk 虚拟声卡 → 会前检测永远"无信号"）。
+ * 指定设备不存在/被拔出（NotFound/Overconstrained）时才回退：先系统默认
+ * 设备（'default'，Chrome/Edge 提供），再不带 deviceId。其余错误（如权限
+ * 被拒）原样抛出。
+ *
+ * @param {{getUserMedia: Function}} mediaDevices
+ * @param {string|null} [deviceId]
+ * @param {object} [base] 约束基线（默认契约约束）
+ * @returns {Promise<MediaStream>}
+ */
+export async function openMicStream(mediaDevices, deviceId = null, base = CAPTURE_CONSTRAINTS) {
+  const attempts = [];
+  if (deviceId) attempts.push({ ...base, deviceId: { exact: deviceId } });
+  if (deviceId !== 'default') attempts.push({ ...base, deviceId: { exact: 'default' } });
+  attempts.push({ ...base });
+  let lastErr;
+  for (const audio of attempts) {
+    try {
+      return await mediaDevices.getUserMedia({ audio });
+    } catch (e) {
+      lastErr = e;
+      if (e?.name !== 'OverconstrainedError' && e?.name !== 'NotFoundError') throw e;
+    }
+  }
+  throw lastErr;
+}
 
 /**
  * @typedef {Object} Segment
@@ -60,7 +93,7 @@ export class CaptureEngine {
    * @param {number} [opts.baseSeq] 媒体帧 seq 起点
    * @param {number} [opts.baseRtpTs] 媒体帧 rtpTs 起点（uint32）
    * @param {Function} [opts.audioWorkletNodeCtor] AudioWorkletNode 构造器（单测可注入）
-   * @param {string|null} [opts.deviceId] 指定输入设备（设备自测页选择；ideal 约束，失效回退默认）
+   * @param {string|null} [opts.deviceId] 指定输入设备（设备自测页选择；exact 约束，设备不存在时回退默认）
    * @param {MediaStream|null} [opts.stream] 注入**已打开**的音频流（会前检测复用同一条流，
    *   避免二次 getUserMedia 打开不同设备/被系统占用）。注入时不再申请麦克风，
    *   stop() 也**不释放**该流（所有权归调用方）；约束合规由调用方保证（§5.3）。
@@ -209,14 +242,11 @@ export class CaptureEngine {
     if (this._started) throw new Error('采集已启动');
 
     // 注入流优先（会前检测复用同一条流）；否则自行申请麦克风。
-    // 四项处理全关（方案 §5.3）；channelCount=1 / sampleRate=48000
-    // deviceId 用 ideal：指定设备失效时回退系统默认，不抛 OverconstrainedError
+    // 回声消除开、其余三项关；channelCount=1 / sampleRate=48000
+    // deviceId 用 exact（见 openMicStream）：设备不存在时才回退系统默认
     let stream = this._injectedStream;
     if (!stream) {
-      const audio = this._deviceId
-        ? { ...CAPTURE_CONSTRAINTS, deviceId: { ideal: this._deviceId } }
-        : CAPTURE_CONSTRAINTS;
-      stream = await this._mediaDevices.getUserMedia({ audio });
+      stream = await openMicStream(this._mediaDevices, this._deviceId);
     }
     this._stream = stream;
 
@@ -327,15 +357,17 @@ export class CaptureEngine {
   async restartInput({ deviceId = this._deviceId } = {}) {
     if (!this._started) throw new Error('采集未启动');
     if (this._injectedStream) throw new Error('注入流模式不支持重新打开麦克风');
-    const audio = deviceId
-      ? { ...CAPTURE_CONSTRAINTS, deviceId: { ideal: deviceId } }
-      : CAPTURE_CONSTRAINTS;
-    const stream = await this._mediaDevices.getUserMedia({ audio });
+    const stream = await openMicStream(this._mediaDevices, deviceId);
     try { this._source?.disconnect(); } catch { /* 已断开 */ }
     for (const track of this._stream?.getTracks() ?? []) track.stop();
     this._stream = stream;
     this._deviceId = deviceId || null;   // 之后的自动重连沿用新设备
     this._connectSource(stream);
+  }
+
+  /** @returns {MediaStreamTrack|null} 当前麦克风轨道（供 WebRTC 收听发布克隆；勿停用/改动原轨道） */
+  get inputTrack() {
+    return this._stream?.getAudioTracks?.()[0] ?? null;
   }
 
   /** @returns {string} 当前输入设备名（未授权或无轨道时为空串） */

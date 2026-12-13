@@ -69,7 +69,7 @@ F:\数据标注\duplex-recorder\
 ```
 浏览器                                        服务端                              离线
 ──────                                        ──────                              ────
-getUserMedia(四项全关)
+getUserMedia(回声消除开，其余三项关)
   ↓
 AudioWorklet ──PCM16──→ Chunker ──HTTP PUT──→ UploadStore ──┐
   │  isMuted 停写        (30s/块,MD5)      (幂等/校验)      │
@@ -428,9 +428,9 @@ HTTP 路由（上传 / manifest / 报表 / 健康）+ WS 升级 + 静态文件�
 ```ts
 class CaptureEngine {
   constructor(opts: { audioContext; onSegmentStart; onSegmentEnd; onOverflow });
-  // 四项音频处理全关
+  // 回声消除开，其余三项关
   static readonly CONSTRAINTS = {
-    echoCancellation: false, noiseSuppression: false,
+    echoCancellation: true, noiseSuppression: false,
     autoGainControl: false, voiceIsolation: false,
     channelCount: 1, sampleRate: 48000
   };
