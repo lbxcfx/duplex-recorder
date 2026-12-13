@@ -862,6 +862,17 @@ test('§3.1 全员尾块齐备 → 自动 CLOSED（无需手动 close），manif
     clock.advance(durationMs);
     await call(url, '/api/session/s1/end', json('POST', { reason: 'manual' }));
 
+    // 会中临时元数据即使与到账分片完全吻合，也不能据此收尾（终稿未到）
+    const prov = await call(url, '/api/session/s1/speaker/spk01/meta', json('PUT', {
+      identity: 'u1', joined_at_mono_ms: 0, provisional: true,
+      recording_segments: [{
+        segment_id: 1, audio_sample_index_start: 0, audio_sample_index_end: total,
+      }],
+    }));
+    assert.equal(prov.status, 200);
+    assert.equal(prov.body.provisional, true);
+    assert.equal(prov.body.auto_closed, false, '临时元数据不触发收尾');
+
     const meta = await call(url, '/api/session/s1/speaker/spk01/meta', json('PUT', {
       identity: 'u1', joined_at_mono_ms: 0, left_at_mono_ms: durationMs,
       recording_segments: [{

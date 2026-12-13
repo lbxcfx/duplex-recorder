@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from contracts import A, HEAL, SESSION  # noqa: E402
+from contracts import A, HEAL, RECORDER, SESSION  # noqa: E402
 from src.pipeline.align import AlignResult, estimate_segment  # noqa: E402
 from src.pipeline.heal import HealStats, plan_heal_span  # noqa: E402
 from src.pipeline.io import (  # noqa: E402
@@ -121,12 +121,14 @@ def _room_seconds(pos: float, al) -> float:
 
 
 def _source_segments(seg_items: list[dict], healable: list, al,
-                     total_raw: int) -> list[dict]:
-    """附录 A `source_segments`：local / ref / mute 三类覆盖 [0, total_raw]。
+                     total_raw: int, unhealable: list | None = None) -> list[dict]:
+    """附录 A `source_segments`：local / ref / missing / mute 覆盖 [0, total_raw]。
 
     local = 实际有本地分片覆盖的区间（按对齐换算到房间时间）；
     ref = 由参考轨热备补齐的区间（参考轨本就在房间时间轴上，不做对齐换算）；
-    其余（闭麦 / 未进房 / 离场 / 无法自愈空洞）= mute（数字静音）。
+    missing = 期望开麦但本地与参考轨都没有数据（无法自愈空洞，轨内为数字静音，
+              整场在 unusable_intervals 中标为不可用）；
+    其余（闭麦 / 未进房 / 离场）= mute（数字静音）。
     """
     covered: list[tuple[float, float, str, int | None]] = []
     for it in seg_items:
@@ -136,6 +138,8 @@ def _source_segments(seg_items: list[dict], healable: list, al,
                             "local", it["segment"]["segment_id"]))
     for a, b in healable:
         covered.append((float(a), float(b), "ref", None))
+    for a, b in unhealable or []:
+        covered.append((float(a), float(b), "missing", None))
     # 只按 (start, end, source) 排序：segment_id 混有 None 与 int，参与比较会 TypeError
     covered.sort(key=lambda c: (c[0], c[1], c[2]))
 
@@ -300,6 +304,68 @@ def _subtract_gaps(segs: list[dict], gaps: list[tuple[int, int]]) -> None:
             samples[ga:gb] = 0
 
 
+def _trim_open_tail(a: int, b: int, mask: np.ndarray) -> tuple[int, int] | None:
+    """推定段尾（open_tail）裁到参考轨最后一帧有效数据处。
+
+    服务端只知道参会者何时离场，不知道离场前是否已闭麦；闭麦期间不上行，参考轨
+    该区间为 MASK_LOSS。若不裁剪，离场前的闭麦时段会被误判为"无法自愈空洞"
+    而把整场对应区间标为不可用。区间内部的丢包空洞（其后仍有有效帧）保留。
+    """
+    f0 = a // FRAME
+    f1 = min(len(mask), -(-b // FRAME))
+    if f1 <= f0:
+        return None
+    ok = np.flatnonzero(np.asarray(mask[f0:f1]) == RECORDER["MASK_OK"])
+    if len(ok) == 0:
+        return None
+    end = min(b, (f0 + int(ok[-1]) + 1) * FRAME)
+    return (a, end) if end > a else None
+
+
+def _expected_spans(sp: dict, mask: np.ndarray) -> list[tuple[int, int]]:
+    """期望开麦区间（原始域）：到账段 + 超时截断的缺失后缀 + 整段/段首/段间缺块。
+
+    超时收尾路径：服务端截断段时写入 expected_audio_sample_index_end（缺失后缀 =
+    [实际段尾, 期望段尾)），整段未到账或段内缺块的期望区间写入 missing_segments。
+    标 open_tail 的区间终点是服务端按离场时刻推定的，先裁到参考轨最后有效帧。
+    """
+    spans = [(s["audio_sample_index_start"], s["audio_sample_index_end"])
+             for s in sp.get("recording_segments", [])]
+    extra = []
+    for s in sp.get("recording_segments", []):
+        exp_end = s.get("expected_audio_sample_index_end")
+        if exp_end is not None and exp_end > s["audio_sample_index_end"]:
+            extra.append((s["audio_sample_index_end"], exp_end, bool(s.get("open_tail"))))
+    for m in sp.get("missing_segments") or []:
+        a, b = int(m["audio_sample_index_start"]), int(m["audio_sample_index_end"])
+        if b > a:
+            extra.append((a, b, bool(m.get("open_tail"))))
+    for a, b, open_tail in extra:
+        if open_tail:
+            t = _trim_open_tail(a, b, mask)
+            if t is None:
+                continue
+            a, b = t
+        spans.append((a, b))
+    return spans
+
+
+def _merge_unusable(items: list[tuple[float, float, str]]) -> list[dict]:
+    """各说话人无法自愈区间（房间秒）→ 整场不可用区间（并集，附涉及的说话人）。"""
+    out: list[dict] = []
+    for a, b, sid in sorted(items):
+        if b <= a:
+            continue
+        if out and a <= out[-1]["end"]:
+            out[-1]["end"] = round(max(out[-1]["end"], b), 3)
+            if sid not in out[-1]["speakers"]:
+                out[-1]["speakers"].append(sid)
+        else:
+            out.append({"start": round(a, 3), "end": round(b, 3), "speakers": [sid],
+                        "reason": "speaker_track_missing"})
+    return out
+
+
 def _person_key(sp: dict) -> str:
     """同一个人可能因多次入会出现多个 speaker_id（时间上不重叠）：按 person_id /
     identity 归并到"人"，用于有效说话人与会话有效性判定；缺省退化为 speaker_id。"""
@@ -403,6 +469,8 @@ def _run(manifest: dict, store, out_dir: Path,
     heal_stats: dict[str, HealStats] = {}
     spans_by_sid: dict[str, list] = {}
     healable_by_sid: dict[str, list] = {}
+    unhealable_by_sid: dict[str, list] = {}
+    unusable_items: list[tuple[float, float, str]] = []
     seg_meta_by_sid: dict[str, list] = {}
     # 串音检测用的 16k 分析副本（交付轨本身 48k，写盘后即释放）
     xt_copies: dict[str, np.ndarray] = {}
@@ -449,14 +517,7 @@ def _run(manifest: dict, store, out_dir: Path,
                     )
 
         # ③ 热备拼接（期望开麦区间 vs 实际覆盖；跳过 mask∈{1,2,3}）
-        # 超时收尾路径：服务端截断段时写入 expected_audio_sample_index_end，
-        # 缺失后缀 = [实际段尾, 期望段尾)。
-        spans = [(s["audio_sample_index_start"], s["audio_sample_index_end"])
-                 for s in sp.get("recording_segments", [])]
-        for s in sp.get("recording_segments", []):
-            exp_end = s.get("expected_audio_sample_index_end")
-            if exp_end is not None and exp_end > s["audio_sample_index_end"]:
-                spans.append((s["audio_sample_index_end"], exp_end))
+        spans = _expected_spans(sp, mask)
         coverage = [(it["segment"]["audio_sample_index_start"] + a,
                      it["segment"]["audio_sample_index_start"] + b)
                     for it in segs for a, b in it["coverage"]]
@@ -467,8 +528,14 @@ def _run(manifest: dict, store, out_dir: Path,
         unhealable_total = sum(e - s for s, e in plan.unhealable)
         heal_stats[sid] = _heal_verdict(healed_total, unhealable_total,
                                         sum(e - s for s, e in spans))
+        # 无法自愈 = 参考轨也没有：不再整场阻断，而是把该区间整场标为不可用
+        if heal_stats[sid].unhealable_verdict == "block":
+            heal_stats[sid].unhealable_verdict = "warn"
         spans_by_sid[sid] = spans
         healable_by_sid[sid] = list(plan.healable)
+        unhealable_by_sid[sid] = list(plan.unhealable)
+        # 缺口按参考轨掩码判定，本就在房间时间轴上（与热备区间同口径，不做对齐换算）
+        unusable_items += [(a / SR, b / SR, sid) for a, b in plan.unhealable]
 
         # ④ 贴回：本地段按各自对齐结果（drift 在此唯一一次补偿）；修复段取自
         # 参考轨、本就在房间时间轴上 → offset=0、drift=0（None = 到达锚定）
@@ -493,10 +560,21 @@ def _run(manifest: dict, store, out_dir: Path,
 
     heal_blocks = [f"{sid}: {hs.reason}" for sid, hs in heal_stats.items()
                    if hs.verdict == "block"]
-    heal_blocks += [f"{sid}: 无法自愈空洞 {hs.unhealable_gap_sec:.1f}s"
-                    for sid, hs in heal_stats.items() if hs.unhealable_verdict == "block"]
+    # 某人某段本地与参考轨都缺失：该区间整场不可用（他在说话、别人麦克风里有他，
+    # 他自己的轨却是空的），其余时间照常交付；不可用区间过多才整场阻断。
+    unusable = _merge_unusable(unusable_items)
+    d_room = manifest["duration_ms"] / 1000
+    unusable_sec = sum(u["end"] - u["start"] for u in unusable)
+    unusable_ratio = unusable_sec / d_room if d_room > 0 else 0.0
+    if unusable_ratio > HEAL["UNUSABLE_BLOCK_RATIO"]:
+        heal_blocks.append(
+            f"不可用区间（有人缺轨且参考轨也无数据）共 {unusable_sec:.1f}s，"
+            f"占整场 {unusable_ratio:.0%} > {HEAL['UNUSABLE_BLOCK_RATIO']:.0%}")
     if heal_blocks:
         raise PipelineBlocked("heal", heal_blocks)
+    if unusable:
+        warnings.append(
+            f"整场有 {len(unusable)} 个不可用区间共 {unusable_sec:.1f}s（见 annotation.unusable_intervals）")
 
     # ── ⑦ 归一化混音（先于 L1，使混音文件一并接受等长门禁；逐轨从已写文件累加） ──
     mix_f32, mix_gain_db = mix_tracks((_wav_view(files[s], n_target) for s in ids),
@@ -594,6 +672,8 @@ def _run(manifest: dict, store, out_dir: Path,
             "os_version": sp.get("os_version"),
             "browser_version": sp.get("browser_version"),
             "consent_id": sp.get("consent_id"),
+            # 参会者离会后未提交元数据：服务端按到账分片推定分段，标签缺省
+            "meta_synthesized": bool(sp.get("meta_synthesized", False)),
             "rtt_median_ms": sp.get("rtt_median_ms"),
             "rtt_p95_ms": sp.get("rtt_p95_ms"),
             "clock_jump_detected": sp.get("clock_jump_detected", False),
@@ -613,7 +693,8 @@ def _run(manifest: dict, store, out_dir: Path,
             "healed_by_ref_sec": round(heal_stats[sid].healed_by_ref_sec, 3),
             # 附录 A：source_segments（local / ref / mute 覆盖整场时间轴）
             "source_segments": _source_segments(
-                seg_meta_by_sid[sid], healable_by_sid[sid], al, total_raw),
+                seg_meta_by_sid[sid], healable_by_sid[sid], al, total_raw,
+                unhealable_by_sid[sid]),
             "mute_ratio": round(mute_ratio_by_sid[sid], 4),
             "mute_events": _mute_events(sp.get("mute_events", []), al),
             "buffer_overflow_events": sp.get("buffer_overflow_events", []),
@@ -631,6 +712,8 @@ def _run(manifest: dict, store, out_dir: Path,
         "duration_sec": manifest["duration_ms"] / 1000,
         "anchor_mode": manifest.get("anchor_mode", "arrival"),
         "speakers": ann_speakers,
+        # 整场不可用区间（房间秒）：某说话人本地轨与参考轨都缺失，标注/训练应跳过
+        "unusable_intervals": unusable,
         "mix_file": rel_mix,
         "mix_gain_db": round(mix_gain_db, 3),
         # 全程未开麦、未录制的参会人（只留名，无轨道）
@@ -643,6 +726,8 @@ def _run(manifest: dict, store, out_dir: Path,
             "unavailable_alignment_count": l2.unavailable_alignment_count,
             "valid_speaker_unaligned_count": l2.valid_speaker_unaligned_count,
             "unhealable_gap_sec": round(l3.unhealable_gap_sec, 3),
+            "unusable_sec": round(unusable_sec, 3),
+            "unusable_ratio": round(unusable_ratio, 4),
             "crosstalk_db": round(l3.crosstalk_db, 2),
             "raw_48k_r1_r2_ok": not any(r.over_threshold_warn for r in spectral.values()),
             "mix_clipping_samples": l3.mix_clipping_samples,

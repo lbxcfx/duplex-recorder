@@ -1241,14 +1241,22 @@ async function enterRoom({ cap, play }) {
     if (pingTicks % 3 === 0) refreshPeers();
   }, 2000);
 
-  // 后台持续上传（方案 §3.4.1：上传确认即删，不能等结算才传）
-  activeUploader = makeUploader(buffer, sessionId, speakerId);
+  // 后台持续上传（方案 §3.4.1：上传确认即删，不能等结算才传）。
+  // 会中逐块串行上传（并发 1），避免突发大流量挤占实时语音的上行带宽。
+  activeUploader = makeUploader(buffer, sessionId, speakerId, 1);
+  provisionalMetaAt = 0;
+  provisionalMetaDirty = true;
+  putProvisionalMeta(true);
   uploadTimer = setInterval(async () => {
     if (bgUploading || settling || !buffer) return;
     bgUploading = true;
     try {
-      await activeUploader.uploadAll({});
+      const r = await activeUploader.uploadAll({});
+      if (r.uploaded > 0) provisionalMetaDirty = true;
     } catch { /* 网络失败：块留在本地，下一轮重试 */ }
+    try {
+      await putProvisionalMeta();
+    } catch { /* 已在内部处理 */ }
     bgUploading = false;
   }, 5000);
   // 元数据快照心跳：刷新/崩溃后可续传（审查 C3）
@@ -1270,11 +1278,46 @@ function withTimeout(p, ms) {
   });
 }
 
-/** @param {ChunkBuffer} buf @param {string} sid @param {string} spk */
-function makeUploader(buf, sid, spk) {
+/**
+ * @param {ChunkBuffer} buf @param {string} sid @param {string} spk
+ * @param {number} [concurrency] 会中后台上传用 1（逐块发送，不与实时语音抢上行带宽）；
+ *   离会结算/续传用默认并发全速补传
+ */
+function makeUploader(buf, sid, spk, concurrency = undefined) {
   return new ChunkUploader({
     buffer: buf, fetch: authFetch, baseUrl: location.origin, sessionId: sid, speakerId: spk,
+    ...(concurrency ? { concurrency } : {}),
   });
+}
+
+/** 会中临时元数据：最短提交间隔（只有几 KB，但没必要每 5s 发一次） */
+const PROVISIONAL_META_INTERVAL_MS = 20000;
+let provisionalMetaAt = 0;
+let provisionalMetaDirty = true;
+
+/**
+ * 会中临时元数据（provisional）：入会即提交、之后随上传进度更新。
+ * 参会者离会后直接关页面时，服务端据此保留其已上传的录音与标签（不整人丢弃）；
+ * 正常离会仍提交终稿覆盖。失败无妨，下一轮再发。
+ */
+async function putProvisionalMeta(force = false) {
+  if (settling || !sessionId || !speakerId || flow.stage !== Stage.ROOM) return;
+  const now = Date.now();
+  if (!force && (!provisionalMetaDirty || now - provisionalMetaAt < PROVISIONAL_META_INTERVAL_MS)) return;
+  provisionalMetaAt = now;
+  provisionalMetaDirty = false;
+  try {
+    const meta = buildMeta(false);
+    meta.provisional = true;
+    const open = capture?.openSegment;
+    meta.open_segment = open
+      ? { segment_id: open.segmentId, audio_sample_index_start: open.audioSampleIndexStart }
+      : null;
+    await api(`/api/session/${sessionId}/speaker/${speakerId}/meta`, 'PUT', meta);
+  } catch (e) {
+    provisionalMetaDirty = true;
+    console.warn('[meta] 临时元数据提交失败（下一轮重试）', e?.message ?? e);
+  }
 }
 
 // ── 采集 ──
@@ -2419,13 +2462,16 @@ async function settle(reason = 'leave') {
 
     flow.startSettlement();
     $('upload-status').textContent = '正在上传录音分片……';
-    const uploader = activeUploader ?? makeUploader(buffer, sessionId, speakerId);
+    // 已离开房间：不再有实时语音，全速补传
+    const uploader = makeUploader(buffer, sessionId, speakerId);
     const r = await uploader.uploadUntilDone({
       onProgress: (done, total) => {
         flow.reportProgress(done, total);
         $('upload-bar').value = total ? done / total : 1;
         $('upload-done').textContent = String(done);
         $('upload-total').textContent = String(total);
+        $('upload-remaining').textContent = total > done
+          ? `还剩 ${total - done} 块，请勿关闭页面` : '即将完成……';
       },
       onWait: ({ delayMs }) => {
         $('upload-wait').textContent = `网络异常，${Math.round(delayMs / 1000)} 秒后自动重试`
@@ -2440,6 +2486,7 @@ async function settle(reason = 'leave') {
     const accepted = await putMetaWithRetry(buildMeta(true, leftAt));
     await finishAttemptStore();
     flow.finishUpload({ failed: [] });
+    $('upload-remaining').textContent = '';
     $('upload-status').textContent = '';
     const notes = [];
     if (r.dropped.length) notes.push(`${r.dropped.length} 个分片被服务端拒收（会议已关闭或数据冲突）`);

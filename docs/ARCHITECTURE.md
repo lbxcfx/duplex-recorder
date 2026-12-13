@@ -570,6 +570,18 @@ def apply_heal(track: np.ndarray, plan: HealPlan, ref: np.ndarray) -> tuple[np.n
 ```
 **规则**（方案 §3.4.2）：块边界拼接 + 10–20ms 交叉淡入淡出；**必须跳过 `loss_mask ∈ {1,2,3}`**；统计 `healed_by_ref_ratio` / `healed_by_ref_sec` / `unhealable_gap_sec`；双门槛判定（`>30% 且 >60s` 或 `>300s` → 阻断）。
 
+**离会后直接关页面 / 缺数据的收尾规则**：
+
+| 情况 | 处理 |
+|---|---|
+| 参会者离会后直接关页面 | 客户端入会即提交**临时元数据**（`provisional: true`，含标签与未封口分段 `open_segment`），会中随上传进度更新；临时元数据不触发自动收尾，终稿到达后覆盖、迟到的临时版被忽略 |
+| 会议结束后无任何上传活动 `SESSION.UPLOAD_IDLE_CLOSE_MIN`（60 min） | 服务端按超时路径收尾（`CLOSED(timeout)`，24h 仍是硬上限）：已上传的照常交付；未封口段终点推定为离场位置（`open_tail`，流水线裁到参考轨最后有效帧，离场前闭麦不算缺失）；完全没有元数据但有分片的参会者按分片推定元数据（`meta_synthesized`，标签为 null） |
+| 某人缺一段，参考轨有 | 从参考轨补齐，`source_segments` 标 `ref`，其他人不受影响 |
+| 某人缺一段，参考轨也没有 | 该区间**整场**写入 `annotation.unusable_intervals`（该人轨内标 `missing`），其余时间照常交付；不再因无法自愈空洞整场阻断 |
+| 不可用区间超过整场 `HEAL.UNUSABLE_BLOCK_RATIO`（50%），或热备替换超硬门槛 | 整场阻断 |
+
+会中后台上传并发为 1（逐块串行，不与实时语音抢上行带宽）；离会结算时全速补传。
+
 ### M15 `timeline/` — 时间轴贴回与等长钉死
 
 ```python

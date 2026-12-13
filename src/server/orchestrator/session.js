@@ -90,6 +90,12 @@ export class Session {
      */
     this.uploadingSinceMonoMs = null;
     /**
+     * @type {number|null} 最近一次上传活动（分片 / 元数据到账）的单调时刻。
+     * UPLOADING 期间无任何上传活动超过 SESSION.UPLOAD_IDLE_CLOSE_MIN → 提前超时收尾
+     * （参会者离会后直接关页面，不必空等 24h）。重启时与 uploadingSinceMonoMs 同样平移。
+     */
+    this.lastUploadActivityMonoMs = null;
+    /**
      * 进离房事件时间线（方案 §3.4.3 ⑥ 判据的数据源）。
      *
      * 只记 `standard` 真人（录制 Bot 不计入人数）。之所以单独留日志而不从
@@ -323,6 +329,11 @@ export class Session {
     this.uploadingSinceMonoMs = this._clock.nowMs();
   }
 
+  /** 登记一次上传活动（分片 / 元数据到账），用于 UPLOADING 空闲收尾计时。 */
+  touchUpload() {
+    this.lastUploadActivityMonoMs = this._clock.nowMs();
+  }
+
   /**
    * UPLOADING → CLOSED。
    * @param {string} reason 'all-chunks-confirmed' | 'timeout'
@@ -466,6 +477,8 @@ export class SessionOrchestrator {
       // 尾块超时计时一律平移到新时钟（不论 T_end 是否冻结）；旧快照无此字段时以 T_end 为起点
       const upSince = snap.uploadingSinceMonoMs ?? (snap.state === State.UPLOADING ? snap.tEndMonoMs : null);
       s.uploadingSinceMonoMs = upSince == null ? null : upSince + delta;
+      // 上传活动不逐次落盘：重启视同一次活动（宁可晚收尾，不因丢失的活动记录提前收尾）
+      s.lastUploadActivityMonoMs = snap.state === State.UPLOADING ? now : null;
       s.allLeftAtMonoMs = active ? shift(snap.allLeftAtMonoMs ?? null) : (snap.allLeftAtMonoMs ?? null);
       s.presenceLog = (snap.presenceLog ?? []).map((e) => ({
         ...e,
@@ -584,6 +597,7 @@ export class SessionOrchestrator {
     /** @type {Array<{sessionId:string, reason:string}>} */
     const closed = [];
     const uploadTimeoutMs = SESSION.UPLOAD_TIMEOUT_HOURS * 3_600_000;
+    const idleCloseMs = SESSION.UPLOAD_IDLE_CLOSE_MIN * 60_000;
     for (const s of this._sessions.values()) {
       // UPLOADING 24h 超时 → 自动 CLOSED('timeout')，按实际到账数据收尾（方案 §3.1）
       const uploadingSince = s.uploadingSinceMonoMs ?? s.tEndMonoMs;
@@ -592,6 +606,17 @@ export class SessionOrchestrator {
         this.close(s.sessionId, 'timeout');
         closed.push({ sessionId: s.sessionId, reason: 'upload-timeout' });
         continue;
+      }
+      // 空闲收尾：会议已结束、且 UPLOAD_IDLE_CLOSE_MIN 内没有任何分片/元数据到账
+      // （常见于参会者离会后直接关页面）→ 同样按超时路径收尾：已上传的保存交付，
+      // 缺失部分由参考轨热备补齐，补不了的区间在交付物中标为不可用。
+      if (s.state === State.UPLOADING && uploadingSince !== null) {
+        const lastActive = Math.max(uploadingSince, s.lastUploadActivityMonoMs ?? -Infinity);
+        if (now - lastActive >= idleCloseMs) {
+          this.close(s.sessionId, 'timeout');
+          closed.push({ sessionId: s.sessionId, reason: 'upload-idle' });
+          continue;
+        }
       }
       if (s.state !== State.RECORDING) continue;
       if (s.t0MonoMs === null) continue;

@@ -284,15 +284,87 @@ def test_e2e_local_chunk_missing_healed(tmp_path):
     assert np.count_nonzero(seg) > len(seg) * 0.5
 
 
-def test_e2e_unhealable_gap_blocks(tmp_path):
-    """本地缺块且参考轨同区间 mask=3 → unhealable > 60s → 硬阻断，无交付物。"""
-    store, manifest, _ = build_session(tmp_path, drop_local_span=(60, 150))
-    # 把 60–150s 参考轨掩码改为 recorder_gap（模拟主备切换空窗叠加缺块）
-    spk1 = manifest["speakers"][0]
-    mkey = spk1["ref_parts"][0]["mask_object_key"]
+def _mask_gap(store, manifest, a_sec, b_sec):
+    """把 spk01 参考轨 [a, b) 秒掩码改为 recorder_gap（参考轨同区间也无数据）。"""
+    mkey = manifest["speakers"][0]["ref_parts"][0]["mask_object_key"]
     m = bytearray(store.get(mkey))
-    m[60 * SR // FRAME:150 * SR // FRAME] = bytes([RECORDER["MASK_RECORDER_GAP"]]) * (90 * SR // FRAME)
+    n = (b_sec - a_sec) * SR // FRAME
+    m[a_sec * SR // FRAME:b_sec * SR // FRAME] = bytes([RECORDER["MASK_RECORDER_GAP"]]) * n
     store.put(mkey, bytes(m))
+
+
+def _declare_missing(manifest):
+    """超时收尾形态：spk01 的分片几乎全未到账（构造器已丢弃对应段），
+    服务端把期望开麦区间写入 missing_segments（0–240s、300–590s）。"""
+    manifest["speakers"][0]["missing_segments"] = [
+        {"audio_sample_index_start": 0, "audio_sample_index_end": 240 * SR},
+        {"audio_sample_index_start": 300 * SR, "audio_sample_index_end": 590 * SR},
+    ]
+
+
+def test_e2e_missing_segments_healed_from_ref(tmp_path):
+    """超时收尾：整段未到账（missing_segments）且参考轨有数据 → 从参考轨补齐，不当作闭麦。"""
+    store, manifest, _ = build_session(tmp_path, drop_local_span=(0, 590))
+    # 只声明 50s（补得太多会触发热备硬门槛，那是另一条规则）
+    manifest["speakers"][0]["missing_segments"] = [
+        {"audio_sample_index_start": 10 * SR, "audio_sample_index_end": 60 * SR},
+    ]
+    result = run(manifest, store, tmp_path / "d")
+    assert result.ok, result.problems
+    spk1 = next(s for s in result.annotation["speakers"] if s["speaker_id"] == "spk01")
+    ref = [x for x in spk1["source_segments"] if x["source"] == "ref"]
+    assert sum(x["end"] - x["start"] for x in ref) == pytest.approx(50.0, abs=0.1)
+    assert result.annotation["unusable_intervals"] == []
+
+
+def test_e2e_open_tail_trimmed_to_last_ref_frame(tmp_path):
+    """推定段尾（open_tail，离场位置）：离场前已闭麦 → 参考轨该段为 LOSS，
+    裁到最后一帧有效数据处，不误判为不可用区间。"""
+    store, manifest, _ = build_session(tmp_path, drop_local_span=(0, 590))
+    # spk01 在 10–50s 开麦；服务端只知道他 200s 离场（推定尾段 10–200s）
+    manifest["speakers"][0]["missing_segments"] = [
+        {"audio_sample_index_start": 10 * SR, "audio_sample_index_end": 200 * SR, "open_tail": True},
+    ]
+    _mask_gap(store, manifest, 50, 200)   # 50s 后闭麦：参考轨无上行
+    result = run(manifest, store, tmp_path / "d")
+    assert result.ok, result.problems
+    assert result.annotation["unusable_intervals"] == []
+    spk1 = next(s for s in result.annotation["speakers"] if s["speaker_id"] == "spk01")
+    ref = [x for x in spk1["source_segments"] if x["source"] == "ref"]
+    assert sum(x["end"] - x["start"] for x in ref) == pytest.approx(40.0, abs=0.1)
+
+
+def test_e2e_unhealable_gap_marks_unusable(tmp_path):
+    """本地缺块且参考轨同区间也无数据（90s）→ 不再整场阻断：
+    该区间整场标为不可用（annotation.unusable_intervals），该人轨内标 missing，其余照常交付。"""
+    store, manifest, _ = build_session(tmp_path, drop_local_span=(60, 150))
+    _mask_gap(store, manifest, 60, 150)
+    out = tmp_path / "d"
+    result = run(manifest, store, out)
+    assert result.ok, result.problems
+    ann = result.annotation
+    assert len(ann["unusable_intervals"]) == 1
+    u = ann["unusable_intervals"][0]
+    assert u["start"] == pytest.approx(60.0, abs=0.05)
+    assert u["end"] == pytest.approx(150.0, abs=0.05)
+    assert u["speakers"] == ["spk01"]
+    assert ann["qa"]["unusable_sec"] == pytest.approx(90.0, abs=0.1)
+    spk1 = next(s for s in ann["speakers"] if s["speaker_id"] == "spk01")
+    missing = [x for x in spk1["source_segments"] if x["source"] == "missing"]
+    assert sum(x["end"] - x["start"] for x in missing) == pytest.approx(90.0, abs=0.1)
+    assert any("不可用区间" in w for w in result.warnings)
+    # 另一人的轨不受影响（照常交付、不截断）
+    from src.pipeline.io import read_wav16
+    spk2 = next(s for s in ann["speakers"] if s["speaker_id"] == "spk02")
+    x, _ = read_wav16(out / spk2["track_file"])
+    assert np.count_nonzero(x[90 * OUT:120 * OUT]) > 30 * OUT * 0.5
+
+
+def test_e2e_unusable_majority_blocks(tmp_path):
+    """不可用区间超过整场 UNUSABLE_BLOCK_RATIO → 整场阻断，无交付物。"""
+    store, manifest, _ = build_session(tmp_path, drop_local_span=(0, 590))
+    _mask_gap(store, manifest, 0, 590)
+    _declare_missing(manifest)
     out = tmp_path / "d"
     with pytest.raises(PipelineBlocked) as ei:
         run(manifest, store, out)
@@ -340,12 +412,10 @@ def test_e2e_cli_exit_codes(tmp_path):
          "--out", str(tmp_path / "d2")],
         cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
     assert proc2.returncode == 0, proc2.stdout + proc2.stderr
-    # 硬门禁失败（本地缺块且参考轨同区间 recorder_gap → 不可修复）：退出码 2
-    store3, manifest3, _ = build_session(tmp_path / "gap", drop_local_span=(60, 150))
-    mkey = manifest3["speakers"][0]["ref_parts"][0]["mask_object_key"]
-    m = bytearray(store3.get(mkey))
-    m[60 * SR // FRAME:150 * SR // FRAME] = bytes([RECORDER["MASK_RECORDER_GAP"]]) * (90 * SR // FRAME)
-    store3.put(mkey, bytes(m))
+    # 硬门禁失败（大部分时间本地与参考轨都缺失 → 不可用区间超半）：退出码 2
+    store3, manifest3, _ = build_session(tmp_path / "gap", drop_local_span=(0, 590))
+    _mask_gap(store3, manifest3, 0, 590)
+    _declare_missing(manifest3)
     mpath3 = tmp_path / "m3.json"
     mpath3.write_text(json.dumps(manifest3), encoding="utf-8")
     proc3 = subprocess.run(

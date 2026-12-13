@@ -200,10 +200,16 @@ test('编排器：24h 尾块超时跨进程重启仍按时触发（单调钟归�
   orch2.restoreSnapshots(snap);
   const s = orch2.get('s1');
   assert.equal(s.durationMs, 60_000, '已冻结时长保持');
-  clock2.advance(SESSION.UPLOAD_TIMEOUT_HOURS * 3_600_000 - 3_600_000 - 1000);
-  orch2.tick();
+  // 期间一直有上传活动（每 30min），只验证 24h 硬上限的跨重启计时
+  const remain = SESSION.UPLOAD_TIMEOUT_HOURS * 3_600_000 - 3_600_000 - 1000;
+  for (let t = 0; t < remain; t += 1_800_000) {
+    clock2.advance(Math.min(1_800_000, remain - t));
+    s.touchUpload();
+    orch2.tick();
+  }
   assert.equal(s.state, State.UPLOADING, '未满 24h 不关');
   clock2.advance(2000);
+  s.touchUpload();
   orch2.tick();
   assert.equal(s.state, State.CLOSED, '满 24h（含重启前 1h）即超时关房');
 });

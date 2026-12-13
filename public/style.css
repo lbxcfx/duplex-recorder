@@ -655,3 +655,7 @@ body.booting button, body.booting input, body.booting select, body.booting a {
   pointer-events: none;
 }
 body.booting button { opacity: .55; }
+
+/* 结算上传：醒目提示不要关页面（离会后直接关页会丢尾块与元数据） */
+.upload-warn { color: #b45309; font-weight: 600; font-size: 1.05rem; margin: .4rem 0; }
+.upload-warn-sub { color: #b45309; margin: .2rem 0 .6rem; }

@@ -15,7 +15,9 @@ import { createServer as createTlsServer } from 'node:https';
 import { SESSION, assertConstantsConsistent } from '../../../contracts/index.js';
 import { SessionStateError, State } from '../orchestrator/session.js';
 import { ChunkUploadError } from '../upload/chunks.js';
-import { ManifestBuilder, ManifestInvariantError, hasOpenedMic } from '../manifest/builder.js';
+import {
+  ManifestBuilder, ManifestInvariantError, hasOpenedMic, resolveMetasForTimeout,
+} from '../manifest/builder.js';
 import {
   HttpError, MAX_CHUNK_BODY_BYTES, readBody, readJsonBody,
   requireId, requireStr, requirePathInt, requireIntHeader, requireMd5Header,
@@ -192,6 +194,8 @@ export function createApiServer({
    * @returns {boolean}
    */
   function isSpeakerComplete(sessionId, meta) {
+    // 会中临时元数据只说明"到目前为止"的情况：尾块与终稿未到，不能据此收尾
+    if (meta.provisional) return false;
     const segs = meta.recording_segments ?? [];
     const status = uploads.getStatus(sessionId, meta.speaker_id);
     const chunks = status.chunks ?? [];
@@ -573,12 +577,15 @@ export function createApiServer({
     const body = await readJsonBody(req);
     if (user && typeof body.identity === 'string') assertIdentityOwnedBy(body.identity, user.user_id);
     const meta = speakerMeta.put(sessionId, speakerId, body);
+    if (!meta.ignored) session.touchUpload();
     // 元数据到齐后若尾块也已齐备 → 自动 CLOSED + manifest 落盘（方案 §3.1）
     const autoClosed = await tryAutoClose(session);
     sendJson(res, 200, {
       session_id: sessionId,
       speaker_id: speakerId,
       segments: meta.recording_segments.length,
+      provisional: Boolean(meta.provisional),
+      ignored: Boolean(meta.ignored),
       session_state: session.state,
       auto_closed: autoClosed,
     });
@@ -602,17 +609,20 @@ export function createApiServer({
     if (session.t0MonoMs === null || session.tEndMonoMs === null) {
       throw new HttpError(409, 'session 尚未冻结 T_end，不能产出 manifest');
     }
-    const meta = speakerMeta.list(sessionId);
+    // 超时收尾（UPLOADING 24h 超时 / 上传空闲超时自动 CLOSED，或手动 close reason=timeout）：
+    // 按实际到账分片重建连续前缀段，缺块后缀写 expected_audio_sample_index_end；
+    // 离会后直接关页面的参会者：用会中临时元数据，或按到账分片推定元数据（不整人丢弃）
+    const lastTransition = session.transitions[session.transitions.length - 1];
+    const uploadTimedOut = session.state === State.CLOSED
+      && lastTransition?.to === State.CLOSED && lastTransition?.reason === 'timeout';
+    const meta = uploadTimedOut
+      ? resolveMetasForTimeout(session, speakerMeta.list(sessionId), uploads.listBySession(sessionId))
+      : speakerMeta.list(sessionId);
     if (meta.length === 0) {
       throw new HttpError(409, '尚无说话人元数据，不能产出 manifest');
     }
     const p = scheduleFinalize(session, recordedSpeakerIds(sessionId, meta));
     if (p) await p;
-    // 超时收尾（UPLOADING 24h 超时自动 CLOSED，或手动 close reason=timeout）：
-    // 按实际到账分片重建连续前缀段，缺块后缀写 expected_audio_sample_index_end
-    const lastTransition = session.transitions[session.transitions.length - 1];
-    const uploadTimedOut = session.state === State.CLOSED
-      && lastTransition?.to === State.CLOSED && lastTransition?.reason === 'timeout';
     const manifest = builder.build(session, meta, { truncateToReceived: uploadTimedOut });
     await rememberManifest(sessionId, manifest);   // M5 报表数据源（最近一次成功产出）
     sendJson(res, 200, manifest);
@@ -676,6 +686,7 @@ export function createApiServer({
     });
     // 最后一个尾块到账 → 若全员齐备则自动 CLOSED（方案 §3.1）
     const session = requireSession(sessionId);
+    if (!r.duplicate) session.touchUpload();
     const autoClosed = await tryAutoClose(session);
     sendJson(res, r.status, {
       object_key: r.objectKey,

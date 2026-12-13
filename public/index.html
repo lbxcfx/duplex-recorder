@@ -420,7 +420,9 @@
 <div id="view-uploading" class="view center-view" hidden>
   <div class="result-card">
     <h2>正在上传采集数据</h2>
-    <p class="result-sub">请保持页面打开，全部分片确认入库后即可关闭。</p>
+    <p class="upload-warn">⚠ 正在上传，请勿关闭页面</p>
+    <p class="result-sub">上传完成后会显示"上传完成"，届时即可关闭。</p>
+    <p id="upload-remaining" class="upload-warn-sub"></p>
     <progress id="upload-bar" value="0" max="1"></progress>
     <p class="stat"><span id="upload-done">0</span> / <span id="upload-total">0</span> 块</p>
     <p id="upload-status"></p>

@@ -46,6 +46,8 @@ export class ManifestInvariantError extends Error {
 export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
   const segments = [];
   const outChunks = [];
+  /** 完全没有到账分片的期望段（交给流水线热备兜底，不能静默当作闭麦） */
+  const missing = [];
   let truncated = false;
   let nextId = 1;
   for (const seg of [...expectedSegs].sort(
@@ -56,6 +58,11 @@ export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
       .sort((a, b) => a.chunk_index - b.chunk_index);
     if (cs.length === 0) {
       truncated = true;
+      missing.push({
+        audio_sample_index_start: seg.audio_sample_index_start,
+        audio_sample_index_end: seg.audio_sample_index_end,
+        ...(seg.open_tail ? { open_tail: true } : {}),
+      });
       continue;
     }
     // 切成极大连续 run
@@ -90,6 +97,14 @@ export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
         truncated = true;
       }
       if (ri > 0 || runStart > segStart) truncated = true;
+      // 段首缺块 / run 之间缺块：同样是期望开麦区间，交给流水线热备兜底
+      const holeStart = ri === 0 ? segStart : (() => {
+        const p = runs[ri - 1][runs[ri - 1].length - 1];
+        return p.first_sample_index + p.sample_count;
+      })();
+      if (runStart > holeStart) {
+        missing.push({ audio_sample_index_start: holeStart, audio_sample_index_end: runStart });
+      }
       segments.push(sub);
       for (const [ci, c] of run.entries()) {
         outChunks.push({ ...c, segment_id: nextId, chunk_index: ci });
@@ -97,7 +112,118 @@ export function rebuildSegmentsForTimeout(expectedSegs, chunks) {
       nextId += 1;
     }
   }
-  return { segments, chunks: outChunks, truncated };
+  return { segments, chunks: outChunks, missing, truncated };
+}
+
+/**
+ * 某参会者在 [T0, T_end] 内最后离场的采样位置（会话原始域，48k）。
+ * 会中原点已对齐到房间时间轴，故位置 ≈ (离场时刻 − T0) × 48。
+ * @param {import('../orchestrator/session.js').Session} session
+ * @param {string} identity
+ * @returns {number}
+ */
+export function leftSampleIndex(session, identity) {
+  const { t0MonoMs, tEndMonoMs } = session.timeline();
+  let leftAt = tEndMonoMs;
+  let present = false;
+  for (const e of session.presenceLog ?? []) {
+    if (e.identity !== identity) continue;
+    if (e.type === 'join') present = true;
+    else if (e.type === 'leave') { present = false; leftAt = Math.min(e.atMonoMs, tEndMonoMs); }
+  }
+  if (present) leftAt = tEndMonoMs;
+  const total = targetSamples(tEndMonoMs - t0MonoMs);
+  return Math.max(0, Math.min(total, Math.round((leftAt - t0MonoMs) * A.RAW_SAMPLE_RATE / 1000)));
+}
+
+/**
+ * 超时收尾前整理说话人元数据（参会者离会后直接关页面的兜底）。
+ *
+ *   - 临时元数据（provisional）：未封口分段补上终点 = 该人离场位置，标 open_tail；
+ *     已声明段若比离场位置短也不延长（只有未封口段的终点是未知的）。
+ *   - 完全没有元数据、但有到账分片的参会者：按分片重建分段（标签缺省为 null），
+ *     最后一段同样延到离场位置并标 open_tail。保证"已上传的录音不因缺元数据被整人丢弃"。
+ *
+ * open_tail 的含义：段尾是推定值。离场前可能已闭麦，流水线须把推定尾段裁到
+ * 参考轨最后一帧有效数据处，裁掉的部分按闭麦处理，不计为缺失。
+ *
+ * @param {import('../orchestrator/session.js').Session} session
+ * @param {Array<object>} metas speakerMeta.list()
+ * @param {Map<string, Array<object>>} chunkIndex speakerId → 到账分片
+ * @returns {Array<object>} 按 speaker_id 升序
+ */
+export function resolveMetasForTimeout(session, metas, chunkIndex) {
+  const out = [];
+  const known = new Set();
+  for (const meta of metas) {
+    known.add(meta.speaker_id);
+    if (!meta.provisional || !meta.open_segment) {
+      out.push(meta);
+      continue;
+    }
+    const leftIdx = leftSampleIndex(session, meta.identity);
+    const open = meta.open_segment;
+    const segs = (meta.recording_segments ?? []).map((s) => ({ ...s }));
+    const hit = segs.find((s) => s.segment_id === open.segment_id);
+    if (hit) {
+      if (leftIdx > hit.audio_sample_index_end) {
+        hit.audio_sample_index_end = leftIdx;
+        hit.open_tail = true;
+      }
+    } else if (leftIdx > open.audio_sample_index_start) {
+      segs.push({
+        segment_id: open.segment_id,
+        audio_sample_index_start: open.audio_sample_index_start,
+        audio_sample_index_end: leftIdx,
+        open_tail: true,
+      });
+    }
+    out.push({ ...meta, recording_segments: segs });
+  }
+  for (const p of session.participants.values()) {
+    if (p.kind !== 'standard') continue;
+    const speakerId = p.meta?.speakerId;
+    if (!speakerId || known.has(speakerId)) continue;
+    const chunks = chunkIndex.get(speakerId) ?? [];
+    if (chunks.length === 0) continue;
+    known.add(speakerId);
+    /** @type {Map<number, {start:number, end:number}>} */
+    const bySeg = new Map();
+    for (const c of chunks) {
+      const end = c.first_sample_index + c.sample_count;
+      const cur = bySeg.get(c.segment_id);
+      if (!cur) bySeg.set(c.segment_id, { start: c.first_sample_index, end });
+      else {
+        cur.start = Math.min(cur.start, c.first_sample_index);
+        cur.end = Math.max(cur.end, end);
+      }
+    }
+    const ids = [...bySeg.keys()].sort((a, b) => a - b);
+    const leftIdx = leftSampleIndex(session, p.identity);
+    const segs = ids.map((id) => ({
+      segment_id: id,
+      audio_sample_index_start: bySeg.get(id).start,
+      audio_sample_index_end: bySeg.get(id).end,
+    }));
+    const last = segs[segs.length - 1];
+    if (leftIdx > last.audio_sample_index_end) {
+      last.audio_sample_index_end = leftIdx;
+      last.open_tail = true;
+    }
+    out.push({
+      speaker_id: speakerId,
+      identity: p.identity,
+      synthesized: true,
+      provisional: false,
+      joined_at_mono_ms: Math.max(0, Math.round(p.joinedAtMonoMs ?? 0)),
+      left_at_mono_ms: p.leftAtMonoMs == null ? null : Math.round(p.leftAtMonoMs),
+      recording_segments: segs,
+      mute_events: [],
+      buffer_overflow_events: [],
+      device_switch_events: [],
+    });
+  }
+  return out.sort((a, b) => (a.speaker_id < b.speaker_id ? -1 : a.speaker_id > b.speaker_id ? 1 : 0));
 }
 
 /**
@@ -301,10 +427,12 @@ export class ManifestBuilder {
         md5: c.md5,
       }));
       let recordingSegments = meta.recording_segments ?? [];
+      let missingSegments = [];
       if (truncateToReceived) {
         const rebuilt = rebuildSegmentsForTimeout(recordingSegments, localChunks);
         recordingSegments = rebuilt.segments;
         localChunks = rebuilt.chunks;
+        missingSegments = rebuilt.missing;
       }
       const refParts = this._recorders
         ? this._recorders.partsFor(session.sessionId, meta.speaker_id)
@@ -343,6 +471,9 @@ export class ManifestBuilder {
         device_switch_events: Array.isArray(meta.device_switch_events) ? meta.device_switch_events : [],
         local_chunks: localChunks,
         ref_parts: refParts,
+        // 超时收尾：整段未到账的期望开麦区间（流水线热备兜底）；元数据由服务端推定时标 synthesized
+        ...(missingSegments.length ? { missing_segments: missingSegments } : {}),
+        ...(meta.synthesized ? { meta_synthesized: true } : {}),
       });
     }
 

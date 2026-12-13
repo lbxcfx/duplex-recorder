@@ -103,8 +103,33 @@ export class SpeakerMetaStore {
       throw new HttpError(400, `speaker_id 与路径不一致：${raw.speaker_id} ≠ ${speakerId}`);
     }
 
+    // 会中临时元数据（provisional）：入会即提交、会中随上传进度更新，保证参会者离会后
+    // 直接关页面时服务端仍有标签与分段信息。终稿一经到达，迟到的临时版一律忽略。
+    const provisional = raw.provisional === true;
+    const existing = this.get(sessionId, speakerId);
+    if (provisional && existing && !existing.provisional) {
+      return { ...existing, ignored: true };
+    }
+    // 未封口（仍在录）的分段：只有起点，终点由服务端在超时收尾时按离场时刻推定
+    let openSegment = null;
+    if (provisional && raw.open_segment != null) {
+      if (typeof raw.open_segment !== 'object' || Array.isArray(raw.open_segment)) {
+        throw new HttpError(400, 'open_segment 必须是对象');
+      }
+      const segId = requireInt(raw.open_segment.segment_id, 'open_segment.segment_id');
+      if (segId < 1) throw new HttpError(400, 'open_segment.segment_id 必须 ≥ 1');
+      openSegment = {
+        segment_id: segId,
+        audio_sample_index_start: requireInt(
+          raw.open_segment.audio_sample_index_start, 'open_segment.audio_sample_index_start',
+        ),
+      };
+    }
+
     const meta = {
       ...raw,
+      provisional,
+      open_segment: openSegment,
       speaker_id: speakerId,
       identity: requireStr(raw.identity, 'identity'),
       joined_at_mono_ms: requireMsTimestamp(raw.joined_at_mono_ms, 'joined_at_mono_ms'),
