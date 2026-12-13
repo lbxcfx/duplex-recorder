@@ -1286,10 +1286,12 @@ function makeUploader(buf, sid, spk) {
  */
 async function startCapture() {
   assembler = new ChunkAssembler({ sampleRate: A.RAW_SAMPLE_RATE });
+  const workletUrl = await workletModuleUrl('capture');
   const make = (ctx) => new CaptureEngine({
     audioContext: ctx,
     mediaDevices: navigator.mediaDevices,
-    workletUrl: '../src/client/capture/worklet.js',
+    workletUrl,
+    workletFallbackUrl: WORKLET_BUNDLES.capture,
     deviceId: selectedMicId,
     deferOrigin: true,
     startMuted: !joinMicOn,
@@ -1559,7 +1561,7 @@ async function checkStillRecording() {
 async function startPlayback(ctx) {
   playCtx = ctx;
   try {
-    await ctx.audioWorklet.addModule('../src/client/playback/playback-worklet.js');
+    await addWorkletModule(ctx, 'playback');
     playNode = new AudioWorkletNode(ctx, 'duplex-playback', {
       numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
     });
@@ -2494,6 +2496,45 @@ window.addEventListener('pageshow', (ev) => {
 
 // ───────────────────────── 启动 ─────────────────────────
 
+// ── AudioWorklet 模块预取 ──
+// worklet 打包为单文件（scripts/gen-worklets.mjs），页面加载即预取为 Blob URL：
+// 点"入会"时 addModule 不再走网络（国内经 Cloudflare 原先逐层串行拉取，入会要 18–37s）。
+const WORKLET_BUNDLES = {
+  capture: '/worklets/capture.worklet.js',
+  playback: '/worklets/playback.worklet.js',
+};
+/** @type {Record<string, Promise<string>>} */
+const workletUrlPromises = {};
+
+/** 预取失败时退回原 URL（addModule 自己再拉一次，不影响功能）。 */
+function workletModuleUrl(kind) {
+  const url = WORKLET_BUNDLES[kind];
+  workletUrlPromises[kind] ??= fetch(url, { credentials: 'same-origin' })
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.text();
+    })
+    .then((src) => URL.createObjectURL(new Blob([src], { type: 'text/javascript' })))
+    .catch((e) => {
+      console.warn('[worklet] 预取失败，入会时直接加载', url, e);
+      delete workletUrlPromises[kind];
+      return url;
+    });
+  return workletUrlPromises[kind];
+}
+
+/** Blob URL 在个别浏览器 addModule 失败时，回退到普通 URL 再试一次。 */
+async function addWorkletModule(ctx, kind) {
+  const url = await workletModuleUrl(kind);
+  try {
+    await ctx.audioWorklet.addModule(url);
+  } catch (e) {
+    if (url === WORKLET_BUNDLES[kind]) throw e;
+    console.warn('[worklet] Blob 加载失败，改用 URL', e);
+    await ctx.audioWorklet.addModule(WORKLET_BUNDLES[kind]);
+  }
+}
+
 (async function boot() {
   try {
     if (authToken) {
@@ -2506,6 +2547,8 @@ window.addEventListener('pageshow', (ev) => {
     }
     showView('view-auth');
   } finally {
+    workletModuleUrl('capture');
+    workletModuleUrl('playback');
     // 模块与事件绑定已就绪：解除启动遮罩（见 index.html #boot-note）
     document.body.classList.remove('booting');
   }

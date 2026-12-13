@@ -82,6 +82,7 @@ export class CaptureEngine {
    * @param {AudioContext} opts.audioContext
    * @param {{getUserMedia: Function}} opts.mediaDevices
    * @param {string} opts.workletUrl
+   * @param {string} [opts.workletFallbackUrl] workletUrl 加载失败时改用（Blob URL 预取的兜底）
    * @param {(samples: Int16Array, startSampleIndex: number) => void} [opts.onSamples]
    * @param {(frame: object) => void} [opts.onMediaFrame]
    * @param {(segment: Segment) => void} [opts.onSegmentStart]
@@ -113,6 +114,7 @@ export class CaptureEngine {
     audioContext,
     mediaDevices,
     workletUrl,
+    workletFallbackUrl,
     deviceId = null,
     stream = null,
     localOnly = false,
@@ -141,6 +143,7 @@ export class CaptureEngine {
     this._ctx = audioContext;
     this._mediaDevices = mediaDevices;
     this._workletUrl = workletUrl;
+    this._workletFallbackUrl = workletFallbackUrl ?? null;
     this._audioWorkletNodeCtor = audioWorkletNodeCtor;
     this._onSamples = onSamples;
     this._onMediaFrame = onMediaFrame;
@@ -251,7 +254,13 @@ export class CaptureEngine {
     this._stream = stream;
 
     try {
-      await this._ctx.audioWorklet.addModule(this._workletUrl);
+      try {
+        await this._ctx.audioWorklet.addModule(this._workletUrl);
+      } catch (e) {
+        // 预取的 Blob URL 在个别浏览器加载失败：退回普通 URL 再试一次
+        if (!this._workletFallbackUrl || this._workletFallbackUrl === this._workletUrl) throw e;
+        await this._ctx.audioWorklet.addModule(this._workletFallbackUrl);
+      }
       const node = new this._audioWorkletNodeCtor(this._ctx, 'duplex-capture', {
         numberOfInputs: 1,
         numberOfOutputs: 0,
