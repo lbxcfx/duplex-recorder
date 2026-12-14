@@ -11,6 +11,7 @@
  *
  * SDK（livekit-client UMD，Apache-2.0）入会时才懒加载，不拖慢登录页。
  */
+import { t } from '../i18n/index.js';
 
 const SDK_URL = '/vendor/livekit-client-2.26.3.umd.js';
 /** 连接（信令 + ICE）超时：超时即回退 WS 收听 */
@@ -26,8 +27,8 @@ export function loadLiveKitSdk(doc = globalThis.document) {
       const s = doc.createElement('script');
       s.src = SDK_URL;
       s.async = true;
-      s.onload = () => (globalThis.LivekitClient ? resolve(globalThis.LivekitClient) : reject(new Error('SDK 加载异常')));
-      s.onerror = () => { sdkPromise = null; reject(new Error('SDK 下载失败')); };
+      s.onload = () => (globalThis.LivekitClient ? resolve(globalThis.LivekitClient) : reject(new Error(t('SDK 加载异常'))));
+      s.onerror = () => { sdkPromise = null; reject(new Error(t('SDK 下载失败'))); };
       doc.head.appendChild(s);
     });
   }
@@ -148,7 +149,7 @@ export class RtcListener {
     });
 
     await withTimeout(room.connect(url, token, { autoSubscribe: true }), RTC_CONNECT_TIMEOUT_MS,
-      'WebRTC 连接超时（UDP 7882 / TCP 7881 可能未放行）');
+      t('WebRTC 连接超时（UDP 7882 / TCP 7881 可能未放行）'));
 
     if (micTrack) {
       const clone = micTrack.clone();

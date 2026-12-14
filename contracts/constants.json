@@ -26,6 +26,8 @@
     "BYTES": 2880000
   },
 
+  "LANGUAGES": ["zh", "en", "de", "fr", "es", "pt", "tr", "id", "ja", "it", "fa", "hi", "af", "ms", "sw", "bn", "ur", "my", "km", "tl", "lo"],
+
   "SESSION": {
     "MAX_SEC": 2700,
     "MIN_SEC": 0,

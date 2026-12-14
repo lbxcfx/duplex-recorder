@@ -10,6 +10,7 @@
  * 为 false），故定义在本模块并在命名上标明为待标定值。
  */
 import { QC } from '../../../contracts/index.js';
+import { t } from '../i18n/index.js';
 
 /**
  * 自检判定阈值。
@@ -542,9 +543,7 @@ export function runSelfCheck({
     : SELFCHECK_THRESHOLDS.MIN_VOICE_LEVEL_DBFS;
   if (levelDb < levelGate) {
     blockers.push(
-      `未检测到足够人声（电平 ${levelDb.toFixed(0)}dBFS 低于 `
-      + `${levelGate.toFixed(0)}dBFS），无法判定设备带宽：`
-      + '请对着麦克风正常说话后重新检测；若使用虚拟声卡（ToDesk 等）请改选真实麦克风',
+      t('未检测到足够人声（电平 {0}dBFS 低于 {1}dBFS），无法判定设备带宽：请对着麦克风正常说话后重新检测；若使用虚拟声卡（ToDesk 等）请改选真实麦克风', levelDb.toFixed(0), levelGate.toFixed(0)),
     );
     return {
       passed: false, blockers, warnings,

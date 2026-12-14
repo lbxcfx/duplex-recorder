@@ -10,10 +10,10 @@
  * 有效说话人（VAD ≥ 60s）与全量分轨分别统计；净语音时长取 QA 的
  * speech_duration_sec（流水线产出），无 QA 时按 0 计（不虚构）。
  */
-import { SPEAKER } from '../../../contracts/index.js';
+import { SPEAKER, LANGUAGES } from '../../../contracts/index.js';
 
-/** §6.5 的 8 语种（与客户端白名单一致）。 */
-export const REPORT_LANGUAGES = Object.freeze(['de', 'en', 'fr', 'es', 'it', 'pt', 'nl', 'pl']);
+/** 报表语种 = 客户端白名单（contracts LANGUAGES）；历史数据里的其他语种另行追加，不丢数。 */
+export const REPORT_LANGUAGES = LANGUAGES;
 export const REPORT_GENDERS = Object.freeze(['female', 'male', 'other']);
 export const REPORT_AGE_GROUPS = Object.freeze(['18-30', '31-45', '46-60', '60+']);
 export const REPORT_ENVIRONMENTS = Object.freeze(['indoor', 'outdoor', 'vehicle', 'other']);
@@ -114,9 +114,11 @@ export class DistributionReport {
    * @returns {object}
    */
   export() {
+    const seen = [...this._byLGA.keys(), ...this._byLE.keys()].map((k) => k.split('|')[0]);
+    const langs = [...REPORT_LANGUAGES, ...[...new Set(seen)].filter((l) => !REPORT_LANGUAGES.includes(l)).sort()];
     /** @type {Record<string, CellStats>} */
     const byLanguageGenderAge = {};
-    for (const lang of REPORT_LANGUAGES) {
+    for (const lang of langs) {
       for (const gender of REPORT_GENDERS) {
         for (const age of REPORT_AGE_GROUPS) {
           const key = `${lang}|${gender}|${age}`;
@@ -128,7 +130,7 @@ export class DistributionReport {
     }
     /** @type {Record<string, CellStats>} */
     const byLanguageEnvironment = {};
-    for (const lang of REPORT_LANGUAGES) {
+    for (const lang of langs) {
       for (const env of REPORT_ENVIRONMENTS) {
         const key = `${lang}|${env}`;
         byLanguageEnvironment[key] = finalizeCell(

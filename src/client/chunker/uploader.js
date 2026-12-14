@@ -12,6 +12,7 @@
  *   - 幂等重放（200）是正常路径：网络抖动后的重试不得产生重复数据
  */
 import { A, CHUNK } from '../../../contracts/index.js';
+import { t } from '../i18n/index.js';
 
 /**
  * 客户端上传策略。
@@ -258,7 +259,7 @@ export class ChunkUploader {
         r = await this.uploadAll({ onProgress });
       } catch (e) {
         const kind = classifyFailure(e.status ?? null);
-        if (kind === 'auth') throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+        if (kind === 'auth') throw new UploadAuthError(t('登录已失效，请重新登录后自动续传'));
         if (kind === 'gone' || kind === 'drop') {
           for (const d of await this._pendingList()) {
             await this._buffer.ack(d.segmentId, d.chunkIndex);
@@ -276,7 +277,7 @@ export class ChunkUploader {
       let retryable = 0;
       for (const f of r.failed) {
         const kind = classifyFailure(f.status);
-        if (kind === 'auth') throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+        if (kind === 'auth') throw new UploadAuthError(t('登录已失效，请重新登录后自动续传'));
         if (kind === 'retry') {
           retryable += 1;
         } else {
@@ -354,7 +355,7 @@ export class ChunkUploader {
       );
     } catch (e) {
       // 网络层错误：可重试
-      throw new ChunkUploadError(`网络错误：${e.message}`, {
+      throw new ChunkUploadError(t('网络错误：{0}', e.message), {
         retryable: true, segmentId: chunk.segmentId, chunkIndex: chunk.chunkIndex,
       });
     }
@@ -367,7 +368,7 @@ export class ChunkUploader {
     } catch {
       // 忽略读取失败
     }
-    throw new ChunkUploadError(`上传失败 HTTP ${res.status}：${detail}`, {
+    throw new ChunkUploadError(t('上传失败 HTTP {0}：{1}', res.status, detail), {
       status: res.status,
       retryable: !NON_RETRYABLE.has(res.status),
       segmentId: chunk.segmentId,

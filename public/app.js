@@ -7,7 +7,7 @@
  * 隐私：姓名/账号仅门户与会中界面显示，buildSpeakerMeta() 不含任何身份字段
  * （方案 §5.1 L-d）；会议号只是 session 的别名，录制契约不变。
  */
-import { A, BUFFER, SESSION, RTT } from '../contracts/index.js';
+import { A, BUFFER, SESSION, RTT, LANGUAGES } from '../contracts/index.js';
 import { UiFlow, Stage } from '../src/client/ui/flow.js';
 import {
   METER_SEGMENTS, rmsLevel, rmsToDbfs, dbToSegments, METER_MIN_DB,
@@ -33,8 +33,48 @@ import { parseDownlinkFrame, DOWNLINK } from '../src/client/playback/jitter.js';
 import {
   micIconSvg, micLevelFromDb, MicLevelSmoother, MIC_SPEAKING_LEVEL,
 } from '../src/client/ui/micicon.js';
+import {
+  t, translateMessage, applyDocumentLanguage, getLanguage, languageName, rememberLanguage, UI_LANGUAGES, LANGUAGE_INFO,
+} from '../src/client/i18n/index.js';
 
 const $ = (id) => document.getElementById(id);
+
+// ───────────────────────── 界面语言 ─────────────────────────
+
+/**
+ * 录音语种默认值：非中文界面 → 界面语言（它本身就在录音语种列表里）；
+ * 中文界面 → 德语（保持原有默认，避免中文运营人员漏改而把外语录音标成中文）。
+ */
+const DEFAULT_REC_LANGUAGE = getLanguage() !== 'zh' && LANGUAGES.includes(getLanguage()) ? getLanguage() : 'de';
+
+/** 填充录音语种下拉框（注册 / 预定会议）：顺序 = contracts LANGUAGES。 */
+function fillLanguageSelect(sel, value) {
+  sel.textContent = '';
+  for (const code of LANGUAGES) sel.append(new Option(languageName(code), code));
+  // 老账号的语种已不在列表（如 nl/pl）：保留该选项，不悄悄改掉
+  if (value && !LANGUAGES.includes(value)) sel.append(new Option(value, value));
+  sel.value = value || DEFAULT_REC_LANGUAGE;
+}
+
+/** 多条提示的分隔符 */
+const LIST_SEP = getLanguage() === 'zh' ? '；' : '; ';
+
+/** 会中 / 上传中不允许切换（切换 = 整页刷新，会打断录音与上传）。 */
+const LANG_SWITCH_VIEWS = new Set(['view-auth', 'view-home', 'view-done', 'view-failed']);
+
+function setupLanguageUi() {
+  applyDocumentLanguage();
+  fillLanguageSelect($('reg-language'), DEFAULT_REC_LANGUAGE);
+  fillLanguageSelect($('sch-language'), DEFAULT_REC_LANGUAGE);
+  const sel = $('ui-lang');
+  for (const code of UI_LANGUAGES) sel.append(new Option(LANGUAGE_INFO[code].native, code));
+  sel.value = getLanguage();
+  sel.addEventListener('change', () => {
+    rememberLanguage(sel.value);
+    location.reload();
+  });
+}
+setupLanguageUi();
 
 /**
  * 时钟跳变判定阈值（方案 §3.3.3 未给具体数值，工程取值）：
@@ -176,7 +216,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * WS 必须真正关闭——否则服务端仍判在线，旧连接的 t-end 还会误触发新一场的结算（审查 M1）。
  */
 function teardownSession() {
-  for (const t of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(t);
+  for (const tm of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(tm);
   elapsedTimer = null;
   pingTimer = null;
   uploadTimer = null;
@@ -255,6 +295,7 @@ function renderBanner() {
 const VIEWS = ['view-auth', 'view-home', 'view-prejoin', 'view-room', 'view-uploading', 'view-done', 'view-failed'];
 function showView(id) {
   for (const v of VIEWS) $(v).hidden = v !== id;
+  $('lang-switch').hidden = !LANG_SWITCH_VIEWS.has(id);
 }
 function openModal(id) { $(id).hidden = false; }
 function closeModal(id) { $(id).hidden = true; }
@@ -291,7 +332,7 @@ async function api(path, method = 'GET', body = undefined) {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
-    const err = new Error('无法连接服务：请确认服务已启动（或刷新页面重试）');
+    const err = new Error(t('无法连接服务：请确认服务已启动（或刷新页面重试）'));
     err.status = 0;
     throw err;
   }
@@ -305,7 +346,7 @@ async function api(path, method = 'GET', body = undefined) {
       localStorage.removeItem('duplex.token');
       showView('view-auth');
     }
-    const err = new Error(json?.error?.message ?? `HTTP ${res.status}: ${text}`);
+    const err = new Error(json?.error?.message ? translateMessage(json.error.message) : `HTTP ${res.status}: ${text}`);
     err.status = res.status;
     throw err;
   }
@@ -364,14 +405,14 @@ $('form-register').addEventListener('submit', async (ev) => {
   $('register-error').textContent = '';
   const pw = $('reg-password').value;
   if (pw !== $('reg-password2').value) {
-    $('register-error').textContent = '两次输入的密码不一致';
+    $('register-error').textContent = t('两次输入的密码不一致');
     return;
   }
   // 单输入框账号：按形态自动识别 用户名 / 手机号 / 邮箱（与登录同一判定规则）
   const identifier = $('reg-identifier').value.trim();
   const kind = identifierTypeClient(identifier);
   if (!kind) {
-    $('register-error').textContent = '账号格式不正确：请输入用户名（2–32 位字母/数字/下划线/连字符）、11 位手机号或邮箱';
+    $('register-error').textContent = t('账号格式不正确：请输入用户名（2–32 位字母/数字/下划线/连字符）、11 位手机号或邮箱');
     return;
   }
   $('btn-do-register').disabled = true;
@@ -386,7 +427,7 @@ $('form-register').addEventListener('submit', async (ev) => {
       environment: $('reg-env').value,
     });
     onAuthed(r.token, r.user);
-    toast('注册成功，已自动登录');
+    toast(t('注册成功，已自动登录'));
   } catch (e) {
     $('register-error').textContent = e.message;
   } finally {
@@ -410,8 +451,8 @@ function formatCode(code) {
 
 function enterHome() {
   const now = new Date();
-  $('home-date').textContent = `${now.getMonth() + 1}月${now.getDate()}日`;
-  $('home-account').textContent = `${authUser.display_name} 已登录`;
+  $('home-date').textContent = now.toLocaleDateString(document.documentElement.lang || undefined, { month: 'long', day: 'numeric' });
+  $('home-account').textContent = t('{0} 已登录', authUser.display_name);
   $('rail-avatar').textContent = authUser.display_name.slice(0, 1) || '🙂';
   $('rail-name').textContent = authUser.display_name;
   $('rail-name').title = authUser.display_name;
@@ -424,8 +465,8 @@ function enterHome() {
 }
 
 const STATE_LABEL = {
-  CREATED: '未开始', RECORDING: '进行中', CLOSING: '收尾中',
-  UPLOADING: '上传中', CLOSED: '已结束', GONE: '已失效',
+  CREATED: t('未开始'), RECORDING: t('进行中'), CLOSING: t('收尾中'),
+  UPLOADING: t('上传中'), CLOSED: t('已结束'), GONE: t('已失效'),
 };
 
 async function refreshMeetings() {
@@ -433,18 +474,18 @@ async function refreshMeetings() {
   try {
     const { meetings } = await api('/api/meetings');
     if (!meetings.length) {
-      list.innerHTML = '<div class="meeting-empty"><div class="empty-cup">☕</div>'
-        + '<p>暂无会议</p><p class="empty-sub">点击上方「预定会议」创建，或「加入会议」凭会议号入会</p></div>';
+      list.innerHTML = '<div class="meeting-empty"><div class="empty-cup">☕</div><p></p><p class="empty-sub"></p></div>';
+      list.querySelector('.meeting-empty p').textContent = t('暂无会议');
+      list.querySelector('.empty-sub').textContent = t('点击上方「预定会议」创建，或「加入会议」凭会议号入会');
       return;
     }
     list.replaceChildren(...meetings.map((m) => {
       const item = document.createElement('div');
       item.className = 'meeting-item';
-      const t = new Date(m.start_at ?? m.created_at);
+      const d0 = new Date(m.start_at ?? m.created_at);
       const time = document.createElement('div');
       time.className = 'meeting-time';
-      time.textContent = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`
-        + ` · ${m.duration_min}分钟`;
+      time.textContent = t('{0}:{1} · {2}分钟', String(d0.getHours()).padStart(2, '0'), String(d0.getMinutes()).padStart(2, '0'), m.duration_min);
       const info = document.createElement('div');
       info.className = 'meeting-info';
       const title = document.createElement('div');
@@ -452,7 +493,7 @@ async function refreshMeetings() {
       title.textContent = m.topic;
       const meta = document.createElement('div');
       meta.className = 'meeting-meta';
-      meta.textContent = `会议号 ${formatCode(m.meeting_code)}${m.is_owner ? ' · 我预定' : ''}`;
+      meta.textContent = t('会议号 {0}{1}', formatCode(m.meeting_code), m.is_owner ? t(' · 我预定') : '');
       info.append(title, meta);
       const state = document.createElement('span');
       state.className = 'meeting-state'
@@ -460,14 +501,14 @@ async function refreshMeetings() {
       state.textContent = STATE_LABEL[m.state] ?? m.state;
       const join = document.createElement('button');
       join.className = 'btn-ghost meeting-join';
-      join.textContent = '入会';
+      join.textContent = t('入会');
       join.disabled = m.state === 'CLOSED' || m.state === 'GONE';
       join.addEventListener('click', () => startJoin(m.meeting_code));
       item.append(time, info, state, join);
       return item;
     }));
   } catch (e) {
-    if (e.status !== 401) toast(`会议列表加载失败：${e.message}`);
+    if (e.status !== 401) toast(t('会议列表加载失败：{0}', e.message));
   }
 }
 
@@ -475,11 +516,11 @@ async function refreshMeetings() {
 
 $('btn-open-schedule').addEventListener('click', () => {
   $('schedule-error').textContent = '';
-  $('sch-topic').value = `${authUser.display_name}预定的会议`;
+  $('sch-topic').value = t('{0}预定的会议', authUser.display_name);
   const now = new Date(Date.now() + 5 * 60000);
   $('sch-date').value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   $('sch-time').value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  $('sch-language').value = authUser.language ?? 'de';
+  fillLanguageSelect($('sch-language'), authUser.language);
   openModal('modal-schedule');
 });
 
@@ -523,9 +564,9 @@ function showScheduled(m) {
 $('btn-copy-code').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(pendingMeeting?.code ?? '');
-    toast('会议号已复制');
+    toast(t('会议号已复制'));
   } catch {
-    toast('复制失败，请手动记录会议号');
+    toast(t('复制失败，请手动记录会议号'));
   }
 });
 $('btn-scheduled-later').addEventListener('click', () => closeModal('modal-scheduled'));
@@ -539,7 +580,7 @@ $('btn-scheduled-join').addEventListener('click', () => {
 /** 会中默认展示名：移动端加设备标注，便于同账号双端入会时区分 */
 function defaultRoomName() {
   const base = authUser?.display_name ?? '';
-  return IS_MOBILE ? `${base}（手机）`.slice(0, 32) : base;
+  return IS_MOBILE ? t('{0}（手机）', base).slice(0, 32) : base;
 }
 
 $('btn-open-join').addEventListener('click', () => {
@@ -554,7 +595,7 @@ $('btn-do-join').addEventListener('click', async () => {
   $('join-error').textContent = '';
   const code = $('join-code').value.replace(/[\s-]/g, '');
   if (!/^\d{9}$/.test(code)) {
-    $('join-error').textContent = '请输入 9 位数字会议号';
+    $('join-error').textContent = t('请输入 9 位数字会议号');
     return;
   }
   await startJoin(code);
@@ -569,7 +610,7 @@ async function startJoin(code) {
   try {
     const m = await api(`/api/meetings/${code}`);
     if (m.state !== 'CREATED' && m.state !== 'RECORDING') {
-      throw new Error(`会议${STATE_LABEL[m.state] ?? m.state}，无法加入`);
+      throw new Error(t('会议{0}，无法加入', STATE_LABEL[m.state] ?? m.state));
     }
     pendingMeeting = {
       code: m.meeting_code, sessionId: m.session_id, topic: m.topic, language: m.language,
@@ -605,12 +646,12 @@ function beginPrejoin() {
   newAttempt();
   flow.login({
     nickname: roomDisplayName || authUser.display_name,
-    language: authUser.language ?? 'de',
+    language: authUser.language ?? DEFAULT_REC_LANGUAGE,
     gender: authUser.gender ?? 'other',
     ageGroup: authUser.age_group ?? '18-30',
     environment: authUser.environment ?? 'indoor',
   });
-  $('prejoin-meeting').textContent = `${pendingMeeting.topic} · 会议号 ${formatCode(pendingMeeting.code)}`;
+  $('prejoin-meeting').textContent = t('{0} · 会议号 {1}', pendingMeeting.topic, formatCode(pendingMeeting.code));
   $('selfcheck-status').textContent = '';
   $('selfcheck-error').textContent = '';
   // 门控状态重置
@@ -618,10 +659,10 @@ function beginPrejoin() {
   micVirtualDevice = false;
   speakerConfirmed = false;
   $('chk-speaker-ok').checked = false;
-  setMicStatus('idle', '未检测');
-  setSpeakerStatus('idle', '未确认');
-  $('mic-hint').textContent = '正在自动打开麦克风……请对着麦克风正常说几句话，等级条会随音量高低跳动。';
-  $('speaker-hint').textContent = '点击"测试扬声器"应能听到两声哔音，且等级条跳动。听不到请更换扬声器。';
+  setMicStatus('idle', t('未检测'));
+  setSpeakerStatus('idle', t('未确认'));
+  $('mic-hint').textContent = t('正在自动打开麦克风……请对着麦克风正常说几句话，等级条会随音量高低跳动。');
+  $('speaker-hint').textContent = t('点击"测试扬声器"应能听到两声哔音，且等级条跳动。听不到请更换扬声器。');
   micEverTested = false;
   if (checkSecureContext()) updatePrejoinGate();
   showView('view-prejoin');
@@ -642,10 +683,10 @@ function checkSecureContext() {
   if (ok) return true;
   // 服务端默认 HTTPS_PORT = PORT + 1000（8080 → 8443）；自定义端口时请以启动日志为准
   const httpsUrl = `https://${location.hostname}:8443${location.pathname}`;
-  $('selfcheck-error').textContent = '当前页面不是安全上下文，浏览器禁用了麦克风。'
+  $('selfcheck-error').textContent = t('当前页面不是安全上下文，浏览器禁用了麦克风。')
     + (location.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(location.hostname)
-      ? `请改用 HTTPS 访问：${httpsUrl}（首次打开需信任自签证书；端口以服务端启动日志为准）。`
-      : '请使用 Chrome / Edge / Safari 并通过 HTTPS 或 localhost 访问。');
+      ? t('请改用 HTTPS 访问：{0}（首次打开需信任自签证书；端口以服务端启动日志为准）。', httpsUrl)
+      : t('请使用 Chrome / Edge / Safari 并通过 HTTPS 或 localhost 访问。'));
   return false;
 }
 
@@ -692,7 +733,7 @@ function updatePrejoinGate() {
   $('btn-selfcheck').disabled = !gate.ok || !secure;
   if (!secure) return;   // 非安全上下文的提示由 checkSecureContext 负责
   if (gate.ok) {
-    $('selfcheck-status').textContent = '麦克风与扬声器均正常，可以入会';
+    $('selfcheck-status').textContent = t('麦克风与扬声器均正常，可以入会');
     $('selfcheck-error').textContent = '';
     return;
   }
@@ -700,12 +741,12 @@ function updatePrejoinGate() {
   if (!micEverTested || (micTest && !micHeardVoice)) {
     $('selfcheck-error').textContent = '';
     $('selfcheck-status').textContent = micTest
-      ? '正在检测麦克风：请对着麦克风正常说几句话，等级条随音量跳动后徽标变 ✓'
-      : '请先点击"检测麦克风"，对着麦克风说话';
+      ? t('正在检测麦克风：请对着麦克风正常说几句话，等级条随音量跳动后徽标变 ✓')
+      : t('请先点击"检测麦克风"，对着麦克风说话');
     return;
   }
   $('selfcheck-status').textContent = '';
-  $('selfcheck-error').textContent = gate.reasons.join('；');
+  $('selfcheck-error').textContent = gate.reasons.join(LIST_SEP);
 }
 
 function buildMeter(el) {
@@ -729,7 +770,7 @@ async function refreshDeviceLists() {
       sel.replaceChildren(...items.map((d) => {
         const opt = document.createElement('option');
         opt.value = d.deviceId;
-        opt.textContent = d.virtual ? `${d.label}（虚拟设备）` : d.label;
+        opt.textContent = d.virtual ? t('{0}（虚拟设备）', d.label) : d.label;
         return opt;
       }));
       if (keep && items.some((d) => d.deviceId === keep)) sel.value = keep;
@@ -743,34 +784,33 @@ async function refreshDeviceLists() {
       selectedMicId = (real ?? inputs[0]).deviceId;
       $('sel-input').value = selectedMicId;
       if (!real) {
-        $('mic-hint').textContent = '未找到真实麦克风：当前只有虚拟声卡（ToDesk 等），它通常收不到你说的话；'
-          + '请连接有线耳机或使用本机麦克风后，点"检测麦克风"重试。';
+        $('mic-hint').textContent = t('未找到真实麦克风：当前只有虚拟声卡（ToDesk 等），它通常收不到你说的话；请连接有线耳机或使用本机麦克风后，点"检测麦克风"重试。');
       }
     }
     if (!outputs.length) {
       $('sel-output').replaceChildren(Object.assign(document.createElement('option'), {
-        value: '', textContent: '系统默认扬声器',
+        value: '', textContent: t('系统默认扬声器'),
       }));
     }
   } catch (e) {
-    $('mic-hint').textContent = `设备枚举失败：${e.message}`;
+    $('mic-hint').textContent = t('设备枚举失败：{0}', e.message);
   }
 }
 
 async function stopSpeakerTest() {
   if (!spkTest) return;
-  const t = spkTest;
+  const st = spkTest;
   spkTest = null;
-  clearInterval(t.timer);
-  try { t.src.stop(); } catch { /* 已停止 */ }
-  await t.ctx.close().catch(() => {});
+  clearInterval(st.timer);
+  try { st.src.stop(); } catch { /* 已停止 */ }
+  await st.ctx.close().catch(() => {});
   renderMeter($('meter-output'), -Infinity);
-  $('btn-speaker-test').textContent = '测试扬声器';
+  $('btn-speaker-test').textContent = t('测试扬声器');
 }
 
 $('btn-speaker-test').addEventListener('click', async () => {
   if (spkTest) { await stopSpeakerTest(); return; }
-  $('speaker-hint').textContent = '正在播放测试音……应能听到两声哔音循环。';
+  $('speaker-hint').textContent = t('正在播放测试音……应能听到两声哔音循环。');
   try {
     const ctx = new AudioContext();
     await ctx.resume();
@@ -788,10 +828,10 @@ $('btn-speaker-test').addEventListener('click', async () => {
     const sinkId = $('sel-output').value;
     if (sinkId && typeof ctx.setSinkId === 'function') {
       await ctx.setSinkId(sinkId).catch((e) => {
-        $('speaker-hint').textContent = `切换输出设备失败：${e.message}（已从默认扬声器播放）`;
+        $('speaker-hint').textContent = t('切换输出设备失败：{0}（已从默认扬声器播放）', e.message);
       });
     } else if (sinkId) {
-      $('speaker-hint').textContent = '当前浏览器不支持选择输出设备，已从系统默认扬声器播放。';
+      $('speaker-hint').textContent = t('当前浏览器不支持选择输出设备，已从系统默认扬声器播放。');
     }
     src.start();
     const data = new Float32Array(analyser.fftSize);
@@ -800,9 +840,9 @@ $('btn-speaker-test').addEventListener('click', async () => {
       renderMeter($('meter-output'), rmsToDbfs(rmsLevel(data, true)));
     }, 80);
     spkTest = { ctx, src, gain, timer };
-    $('btn-speaker-test').textContent = '停止测试';
+    $('btn-speaker-test').textContent = t('停止测试');
   } catch (e) {
-    $('speaker-hint').textContent = `扬声器测试失败：${e.message}`;
+    $('speaker-hint').textContent = t('扬声器测试失败：{0}', e.message);
     await stopSpeakerTest();
   }
 });
@@ -814,29 +854,29 @@ $('vol-output').addEventListener('input', () => {
 // 扬声器"亲耳确认"：输出等级条只证明信号在送，听得到与否须用户确认
 $('chk-speaker-ok').addEventListener('change', () => {
   speakerConfirmed = $('chk-speaker-ok').checked;
-  setSpeakerStatus(speakerConfirmed ? 'ok' : 'idle', speakerConfirmed ? '✓ 已确认' : '未确认');
+  setSpeakerStatus(speakerConfirmed ? 'ok' : 'idle', speakerConfirmed ? t('✓ 已确认') : t('未确认'));
   updatePrejoinGate();
 });
 
 async function stopMicTest() {
   if (!micTest) return;
-  const t = micTest;
+  const mt = micTest;
   micTest = null;
-  cancelAnimationFrame(t.raf);
-  for (const track of t.stream.getTracks()) track.stop();
-  await t.ctx.close().catch(() => {});
+  cancelAnimationFrame(mt.raf);
+  for (const track of mt.stream.getTracks()) track.stop();
+  await mt.ctx.close().catch(() => {});
   renderMeter($('meter-input'), -Infinity);
-  if ($('mic-readout')) $('mic-readout').textContent = '电平 -- dBFS';
-  $('btn-mic-test').textContent = '检测麦克风';
+  if ($('mic-readout')) $('mic-readout').textContent = t('电平 -- dBFS');
+  $('btn-mic-test').textContent = t('检测麦克风');
   // 停止后徽标保留结论：收到过声音即"正常"，否则"未检测到声音"
-  if (micHeardVoice) setMicStatus('ok', '✓ 正常');
-  else setMicStatus('idle', '未检测到声音');
+  if (micHeardVoice) setMicStatus('ok', t('✓ 正常'));
+  else setMicStatus('idle', t('未检测到声音'));
 }
 
 $('btn-mic-test').addEventListener('click', async () => {
   if (micTest) { await stopMicTest(); updatePrejoinGate(); return; }
-  $('mic-hint').textContent = '正在检测……请对着麦克风正常说几句话，等级条应随声音跳动。';
-  setMicStatus('testing', '检测中');
+  $('mic-hint').textContent = t('正在检测……请对着麦克风正常说几句话，等级条应随声音跳动。');
+  setMicStatus('testing', t('检测中'));
   micEverTested = true;
   try {
     selectedMicId = $('sel-input').value || null;
@@ -845,7 +885,7 @@ $('btn-mic-test').addEventListener('click', async () => {
     const selLabel = $('sel-input').selectedOptions[0]?.textContent ?? '';
     micVirtualDevice = isVirtualAudioDevice(selLabel);
     if (micVirtualDevice) {
-      $('mic-hint').textContent = '注意：当前选的是虚拟声卡（ToDesk 等），通常收不到你说的话；听不到声音就请改选真实麦克风。';
+      $('mic-hint').textContent = t('注意：当前选的是虚拟声卡（ToDesk 等），通常收不到你说的话；听不到声音就请改选真实麦克风。');
     }
     // exact 打开所选设备（ideal 会被浏览器"择优"换成别的设备，见 openMicStream）
     const stream = await openMicStream(navigator.mediaDevices, selectedMicId);
@@ -904,8 +944,8 @@ $('btn-mic-test').addEventListener('click', async () => {
         const ro = $('mic-readout');
         if (ro) {
           ro.textContent = db <= METER_MIN_DB
-            ? '无输入信号（该设备没有收到声音）'
-            : `电平 ${db.toFixed(0)} dBFS`;
+            ? t('无输入信号（该设备没有收到声音）')
+            : t('电平 {0} dBFS', db.toFixed(0));
         }
       }
       // 收到声音（连续 150ms 越过门限）即算通过；之后条继续随音量变化
@@ -913,18 +953,18 @@ $('btn-mic-test').addEventListener('click', async () => {
         if (liveSinceMs === null) liveSinceMs = now;
         if (!micHeardVoice && now - liveSinceMs >= MIC_VOICE_HOLD_MS) {
           micHeardVoice = true;
-          $('mic-hint').textContent = '已收到声音，麦克风正常。接下来点"测试扬声器"，听到哔音后勾选确认即可入会。';
+          $('mic-hint').textContent = t('已收到声音，麦克风正常。接下来点"测试扬声器"，听到哔音后勾选确认即可入会。');
           updatePrejoinGate();
         }
       } else {
         liveSinceMs = null;
       }
-      setMicStatus(micHeardVoice ? 'ok' : 'testing', micHeardVoice ? '✓ 正常' : '等待说话');
+      setMicStatus(micHeardVoice ? 'ok' : 'testing', micHeardVoice ? t('✓ 正常') : t('等待说话'));
       if (micTest) micTest.raf = requestAnimationFrame(tick);
     };
     micTest = { ctx, stream, analyser, gain, raf: 0, deviceId: selectedMicId };
     micTest.raf = requestAnimationFrame(tick);
-    $('btn-mic-test').textContent = '停止检测';
+    $('btn-mic-test').textContent = t('停止检测');
     updatePrejoinGate();
     setTimeout(() => {
       if (!micTest || micHeardVoice) return;
@@ -933,23 +973,18 @@ $('btn-mic-test').addEventListener('click', async () => {
       // 阈值 0.5：实测无输入设备 66–69% 的帧属于这一类，正常麦克风仅 2–3%。
       const mostlyNonVoice = framesTotal > 0 && framesNonVoice / framesTotal > 0.5;
       $('mic-hint').textContent = micVirtualDevice
-        ? '当前选的是远程桌面软件（ToDesk 等）的虚拟声卡，它收不到你说的话。'
-          + '请在你面前的电脑或手机上直接用浏览器打开本网站；'
-          + '若必须在远程电脑上使用，请先在远程软件里开启“麦克风重定向”，再重新检测。'
+        ? t('当前选的是远程桌面软件（ToDesk 等）的虚拟声卡，它收不到你说的话。请在你面前的电脑或手机上直接用浏览器打开本网站；若必须在远程电脑上使用，请先在远程软件里开启“麦克风重定向”，再重新检测。')
         : mostlyNonVoice
-        ? '这个设备没有交付人声信号（收到的只是低频摆动）：请改选正在使用的麦克风，'
-          + '或确认系统"输入音量"不为 0；仍不行就在系统声音设置里换一个输入设备。'
-        : '没有收到声音：请确认①下拉框选的是正在用的麦克风；'
-          + '②Windows 设置→系统→声音→输入，输入音量不为 0 且说话时音量条会动；'
-          + '③笔记本键盘上的麦克风静音键/隐私开关未打开；④换一个麦克风重试。';
-      setMicStatus('bad', '✗ 无信号');
+        ? t('这个设备没有交付人声信号（收到的只是低频摆动）：请改选正在使用的麦克风，或确认系统"输入音量"不为 0；仍不行就在系统声音设置里换一个输入设备。')
+        : t('没有收到声音：请确认①下拉框选的是正在用的麦克风；②Windows 设置→系统→声音→输入，输入音量不为 0 且说话时音量条会动；③笔记本键盘上的麦克风静音键/隐私开关未打开；④换一个麦克风重试。');
+      setMicStatus('bad', t('✗ 无信号'));
     }, 8000);
   } catch (e) {
-    $('mic-hint').textContent = `麦克风检测失败：${e.message}`;
-    setMicStatus('bad', '✗ 失败');
+    $('mic-hint').textContent = t('麦克风检测失败：{0}', e.message);
+    setMicStatus('bad', t('✗ 失败'));
     await stopMicTest();
     $('selfcheck-status').textContent = '';
-    $('selfcheck-error').textContent = `麦克风无法打开：${e.message}`;
+    $('selfcheck-error').textContent = t('麦克风无法打开：{0}', e.message);
   }
 });
 
@@ -963,8 +998,8 @@ $('sel-input').addEventListener('change', async () => {
   await stopMicTest();
   micHeardVoice = false;
   micVirtualDevice = false;
-  setMicStatus('idle', '未检测');
-  $('mic-hint').textContent = '已更换麦克风：请重新点击"检测麦克风"并对着它说话。';
+  setMicStatus('idle', t('未检测'));
+  $('mic-hint').textContent = t('已更换麦克风：请重新点击"检测麦克风"并对着它说话。');
   updatePrejoinGate();
   if (wasTesting) $('btn-mic-test').click();
 });
@@ -972,8 +1007,8 @@ $('sel-output').addEventListener('change', async () => {
   // 换扬声器 → 之前的"已确认"作废，须重新测试并确认
   speakerConfirmed = false;
   $('chk-speaker-ok').checked = false;
-  setSpeakerStatus('idle', '未确认');
-  $('speaker-hint').textContent = '已更换扬声器：请重新点击"测试扬声器"，听到哔音后勾选确认。';
+  setSpeakerStatus('idle', t('未确认'));
+  $('speaker-hint').textContent = t('已更换扬声器：请重新点击"测试扬声器"，听到哔音后勾选确认。');
   updatePrejoinGate();
   if (spkTest && typeof spkTest.ctx.setSinkId === 'function') {
     await spkTest.ctx.setSinkId($('sel-output').value).catch(() => {});
@@ -991,7 +1026,7 @@ $('btn-selfcheck').addEventListener('click', async () => {
     speakerConfirmed,
   });
   if (!gate.ok) {
-    $('selfcheck-error').textContent = gate.reasons.join('；');
+    $('selfcheck-error').textContent = gate.reasons.join(LIST_SEP);
     return;
   }
   // iOS/Safari：AudioContext 必须在用户手势的同步段内创建并 resume，
@@ -1002,7 +1037,7 @@ $('btn-selfcheck').addEventListener('click', async () => {
   await stopMicTest();
   selectedMicId = $('sel-input').value || selectedMicId;
   $('selfcheck-error').textContent = '';
-  $('selfcheck-status').textContent = '正在入会……';
+  $('selfcheck-status').textContent = t('正在入会……');
   $('btn-selfcheck').disabled = true;
   // 界面状态机统一在此推进：beginPrejoin 已 login → SELFCHECK，
   // 门控通过即 applySelfCheck(passed) → ROOM（enterRoom 的前置阶段）。
@@ -1023,7 +1058,7 @@ $('btn-selfcheck').addEventListener('click', async () => {
     flow = new UiFlow({ clock: { nowMs: () => performance.now() } });
     flow.login({
       nickname: roomDisplayName || authUser.display_name,
-      language: authUser.language ?? 'de',
+      language: authUser.language ?? DEFAULT_REC_LANGUAGE,
       gender: authUser.gender ?? 'other',
       ageGroup: authUser.age_group ?? '18-30',
       environment: authUser.environment ?? 'indoor',
@@ -1062,12 +1097,12 @@ function friendlyMediaError(e) {
   switch (e?.name) {
     case 'NotAllowedError':
     case 'SecurityError':
-      return '麦克风权限被拒绝：请在浏览器地址栏允许使用麦克风后重试。';
+      return t('麦克风权限被拒绝：请在浏览器地址栏允许使用麦克风后重试。');
     case 'NotFoundError':
     case 'OverconstrainedError':
-      return '找不到可用的麦克风：请连接麦克风后重新检测。';
+      return t('找不到可用的麦克风：请连接麦克风后重新检测。');
     case 'NotReadableError':
-      return '麦克风被其他程序占用：请关闭占用麦克风的软件后重试。';
+      return t('麦克风被其他程序占用：请关闭占用麦克风的软件后重试。');
     default:
       return e?.message ?? String(e);
   }
@@ -1105,12 +1140,12 @@ async function enterRoom({ cap, play }) {
     snap = await api(`/api/session/${sessionId}`);
   } catch (e) {
     if (e.status === 404) {
-      throw new Error(`会议 ${sessionId} 不存在（服务端数据可能已重置），请返回主页重新预定。`);
+      throw new Error(t('会议 {0} 不存在（服务端数据可能已重置），请返回主页重新预定。', sessionId));
     }
     throw e;
   }
   if (snap.state !== 'CREATED' && snap.state !== 'RECORDING') {
-    throw new Error(`会议${STATE_LABEL[snap.state] ?? snap.state}，无法加入`);
+    throw new Error(t('会议{0}，无法加入', STATE_LABEL[snap.state] ?? snap.state));
   }
 
   // ② 本地存储（每个 attempt 一个库）
@@ -1119,7 +1154,7 @@ async function enterRoom({ cap, play }) {
   // ③ 采集（入会前即打开设备；原点未定前数据丢弃）
   await withTimeout(audioCtx.resume(), 4000).catch(() => {});
   if (audioCtx.state !== 'running') {
-    throw new Error('音频设备未能启动：请点击页面任意位置后重新点击"入会"。');
+    throw new Error(t('音频设备未能启动：请点击页面任意位置后重新点击"入会"。'));
   }
   await startCapture();
 
@@ -1133,7 +1168,7 @@ async function enterRoom({ cap, play }) {
     } catch (e) {
       if (e.status !== 409) throw e;
       snap = await api(`/api/session/${sessionId}`);    // 他人已先开始
-      if (snap.state !== 'RECORDING') throw new Error(`会议状态 ${snap.state} 不可加入`);
+      if (snap.state !== 'RECORDING') throw new Error(t('会议状态 {0} 不可加入', snap.state));
     }
   }
 
@@ -1154,7 +1189,7 @@ async function enterRoom({ cap, play }) {
   try {
     await roomSocket.connect();
   } catch (e) {
-    throw new Error(`入会失败：${e.message}`);
+    throw new Error(t('入会失败：{0}', e.message));
   }
   const joinedPc = performance.now();
 
@@ -1162,7 +1197,7 @@ async function enterRoom({ cap, play }) {
   //    + 收到回执以来的本地流逝。离线对齐只在 ±200ms 内搜索，本地索引必须与房间域一致。
   const info = await api(`/api/session/${sessionId}`);
   const me = info.participants.find((p) => p.identity === identity && p.left_at_mono_ms == null);
-  if (!me || info.t0_mono_ms == null) throw new Error('入会状态异常：服务端未登记本设备，请重试');
+  if (!me || info.t0_mono_ms == null) throw new Error(t('入会状态异常：服务端未登记本设备，请重试'));
   joinedAtMonoMs = me.joined_at_mono_ms;
   flow.enterRoom({
     sessionId, speakerId, identity,
@@ -1178,13 +1213,13 @@ async function enterRoom({ cap, play }) {
     capture.setOrigin(Math.max(0, Math.round((originMs * A.RAW_SAMPLE_RATE) / 1000))),
     4000,
   ).catch(() => null);
-  if (origin === null) throw new Error('采集未启动（音频设备无响应），请重试');
+  if (origin === null) throw new Error(t('采集未启动（音频设备无响应），请重试'));
   lastBoundarySeen = origin;
   await persistSnapshot();
 
   // ⑧ 会中界面
   $('room-topic-title').textContent = info.topic;
-  $('room-code').textContent = pendingMeeting ? `会议号 ${formatCode(pendingMeeting.code)}` : sessionId;
+  $('room-code').textContent = pendingMeeting ? t('会议号 {0}', formatCode(pendingMeeting.code)) : sessionId;
   $('room-state').textContent = STATE_LABEL[info.state] ?? info.state;
   $('room-state').dataset.state = info.state;
   $('room-timer').textContent = `00:00 / ${fmtClock(SESSION.MAX_SEC)}`;
@@ -1273,8 +1308,8 @@ async function enterRoom({ cap, play }) {
 /** @template T @param {Promise<T>} p @param {number} ms @returns {Promise<T>} */
 function withTimeout(p, ms) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('超时')), ms);
-    Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+    const tm = setTimeout(() => reject(new Error(t('超时'))), ms);
+    Promise.resolve(p).then((v) => { clearTimeout(tm); resolve(v); }, (e) => { clearTimeout(tm); reject(e); });
   });
 }
 
@@ -1380,7 +1415,7 @@ async function startCapture() {
         setBanner('input', null);
       } else {
         openGap('no_input', sampleIndex);
-        setBanner('input', '⚠ 麦克风没有输入信号（设备断开或被系统静音），正在等待恢复……');
+        setBanner('input', t('⚠ 麦克风没有输入信号（设备断开或被系统静音），正在等待恢复……'));
       }
     },
     onTrackEnded: () => { handleTrackEnded(); },
@@ -1481,7 +1516,7 @@ function onCaptureContextState() {
   if (!suspendedAt) {
     suspendedAt = { pc: performance.now() };
     openGap('context_suspended', capture.audioClockEnd);
-    setBanner('ctx', '⚠ 音频被系统中断（锁屏/来电/切后台），恢复后自动继续；请尽量保持页面在前台。');
+    setBanner('ctx', t('⚠ 音频被系统中断（锁屏/来电/切后台），恢复后自动继续；请尽量保持页面在前台。'));
   }
   audioCtx.resume().catch(() => {});
 }
@@ -1505,7 +1540,7 @@ window.addEventListener('online', () => {
 async function handleTrackEnded() {
   if (restartingInput || settling) return;
   restartingInput = true;
-  setBanner('track', '⚠ 麦克风已断开，正在尝试重新连接……');
+  setBanner('track', t('⚠ 麦克风已断开，正在尝试重新连接……'));
   try {
     for (let i = 0; i < 10 && capture && !settling; i += 1) {
       try {
@@ -1519,12 +1554,12 @@ async function handleTrackEnded() {
           recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'auto_reconnect');
         }
         setBanner('track', null);
-        toast('麦克风已恢复');
+        toast(t('麦克风已恢复'));
         return;
       } catch { /* 设备暂不可用 */ }
       await sleep(2000);
     }
-    if (!settling) setBanner('track', '⚠ 麦克风无法恢复：请检查设备；可点击"离开会议"上传已录内容后重新入会。');
+    if (!settling) setBanner('track', t('⚠ 麦克风无法恢复：请检查设备；可点击"离开会议"上传已录内容后重新入会。'));
   } finally {
     restartingInput = false;
   }
@@ -1562,7 +1597,7 @@ function onRoomMessage(msg) {
 
 function onSocketStatus(s) {
   if (s.state === 'reconnecting') {
-    setBanner('net', `⚠ 网络中断，正在重连（第 ${s.attempt} 次）……本地录音不受影响。`);
+    setBanner('net', t('⚠ 网络中断，正在重连（第 {0} 次）……本地录音不受影响。', s.attempt));
   } else if (s.state === 'open') {
     setBanner('net', null);
   }
@@ -1574,11 +1609,11 @@ function onSocketJoined(msg, { reconnect }) {
   // 重连后同步本端静音态与成员列表
   if (capture?.muted) roomSocket?.sendJson({ t: 'mute' });
   refreshPeers();
-  toast('已重新连接会议');
+  toast(t('已重新连接会议'));
 }
 
 function onSocketFatal(e) {
-  setBanner('net', `已与会议断开：${e.message}`);
+  setBanner('net', t('已与会议断开：{0}', e.message));
   settle('fatal');
 }
 
@@ -1617,7 +1652,7 @@ async function startPlayback(ctx) {
     playNode.port.postMessage({ type: 'enable', enabled: listening });
   } catch (e) {
     console.warn('[playback] 收听不可用', e);
-    toast('收听功能不可用（不影响录制）', 3600);
+    toast(t('收听功能不可用（不影响录制）'), 3600);
     stopPlayback();
   }
 }
@@ -1627,11 +1662,11 @@ function playbackStats() {
   if (!playNode) return Promise.resolve(null);
   return new Promise((resolve) => {
     const node = playNode;
-    const t = setTimeout(() => resolve(null), 1000);
+    const tm = setTimeout(() => resolve(null), 1000);
     const prev = node.port.onmessage;
     node.port.onmessage = (ev) => {
       if (ev.data?.type !== 'stats') return;
-      clearTimeout(t);
+      clearTimeout(tm);
       node.port.onmessage = prev;
       resolve(ev.data);
     };
@@ -1669,8 +1704,8 @@ function feedRemoteLevelDb(sourceId, db) {
 
 function updateNetChannel() {
   $('room-net').title = rtcActive
-    ? '网络往返时延（录音通道）｜实时通话：WebRTC'
-    : '网络往返时延（录音通道）｜实时通话：备用通道';
+    ? t('网络往返时延（录音通道）｜实时通话：WebRTC')
+    : t('网络往返时延（录音通道）｜实时通话：备用通道');
   $('room-net').dataset.channel = rtcActive ? 'rtc' : 'ws';
 }
 
@@ -1693,7 +1728,7 @@ async function startRtc() {
     onLost: ({ reason }) => { if (rtc === r) fallbackToWs(reason); },
     onAutoplayBlocked: (blocked) => {
       rtcAutoplayBlocked = blocked;
-      if (blocked) toast('点击页面任意位置，开启对方声音', 4000);
+      if (blocked) toast(t('点击页面任意位置，开启对方声音'), 4000);
     },
   });
   rtc = r;
@@ -1728,7 +1763,7 @@ function fallbackToWs(reason) {
   roomSocket?.sendJson({ t: 'listen', on: true });
   playNode?.port.postMessage({ type: 'enable', enabled: listening });
   updateNetChannel();
-  if (wasActive) toast('实时通话已切换到备用通道', 3000);
+  if (wasActive) toast(t('实时通话已切换到备用通道'), 3000);
   console.warn('[rtc] 已回退 WS 收听：', reason);
   rtcRetryTimer = setTimeout(startRtc, 30000);
 }
@@ -1755,7 +1790,7 @@ function onDownlink(data) {
 function updateListenButton() {
   $('btn-listen').setAttribute('aria-pressed', String(listening));
   // 文案保持短（移动端工具栏一格放得下），开/关由图标颜色与 aria-pressed 表达
-  $('listen-label').textContent = listening ? '收听：开' : '收听：关';
+  $('listen-label').textContent = listening ? t('收听：开') : t('收听：关');
 }
 
 $('btn-listen').addEventListener('click', () => {
@@ -1786,11 +1821,11 @@ async function openAttemptStore() {
   } catch (e) {
     console.warn('[store] IndexedDB 不可用，降级内存', e);
     chunkStore = new InMemoryChunkStore();
-    setBanner('storage', '⚠ 浏览器本地存储不可用：录音暂存内存并持续上传，请勿刷新或关闭页面。');
+    setBanner('storage', t('⚠ 浏览器本地存储不可用：录音暂存内存并持续上传，请勿刷新或关闭页面。'));
   }
   buffer = new ChunkBuffer({
     store: chunkStore,
-    onStoreError: () => setBanner('storage', '⚠ 本地存储写入失败：录音暂存内存并持续上传，请勿刷新或关闭页面。'),
+    onStoreError: () => setBanner('storage', t('⚠ 本地存储写入失败：录音暂存内存并持续上传，请勿刷新或关闭页面。')),
   });
 }
 
@@ -1936,7 +1971,7 @@ async function resumeLeftovers() {
   } finally {
     resumeRunning = false;
   }
-  if (done) toast(`已自动上传 ${done} 段上次未完成的录音`, 4000);
+  if (done) toast(t('已自动上传 {0} 段上次未完成的录音', done), 4000);
 }
 
 // ── 成员渲染 ──
@@ -1977,7 +2012,7 @@ function renderMembers() {
     mic.className = `member-mic${muted ? ' muted' : ''}`;
     mic.innerHTML = micIconSvg();
     mic.dataset.micId = p.identity;
-    mic.title = muted ? '已静音' : '麦克风已开启';
+    mic.title = muted ? t('已静音') : t('麦克风已开启');
     avatar.appendChild(mic);
     const nameEl = document.createElement('div');
     nameEl.className = 'member-name';
@@ -1985,7 +2020,7 @@ function renderMembers() {
     if (isMe) {
       const tag = document.createElement('span');
       tag.className = 'me-tag';
-      tag.textContent = '（我）';
+      tag.textContent = t('（我）');
       nameEl.appendChild(tag);
     }
     tile.append(avatar, nameEl);
@@ -1998,7 +2033,7 @@ function renderMembers() {
     mini.textContent = name.slice(0, 1);
     const rowName = document.createElement('span');
     rowName.className = 'member-row-name';
-    rowName.textContent = `${name}${isMe ? '（我）' : ''}`;
+    rowName.textContent = `${name}${isMe ? t('（我）') : ''}`;
     const rowMic = document.createElement('span');
     rowMic.className = `member-row-mic${muted ? ' muted' : ''}`;
     rowMic.innerHTML = micIconSvg();
@@ -2046,11 +2081,10 @@ function handleBufferOverflow(reason, bytes) {
     capture.enterLocalOnly();
     flow.setMuted(true);
     updateMuteButton(true);
-    $('mute-label').textContent = '本地已停';
+    $('mute-label').textContent = t('本地已停');
   }
   $('btn-mute').disabled = true;
-  setBanner('overflow', `⚠ 本地缓冲已达硬上限（${Math.round(bytes / 1024 / 1024)}MB），`
-    + '已停止本地录制；实时采集仍在继续，缺口将由参考轨热备补齐。请保持页面打开直到上传结算。');
+  setBanner('overflow', t('⚠ 本地缓冲已达硬上限（{0}MB），已停止本地录制；实时采集仍在继续，缺口将由参考轨热备补齐。请保持页面打开直到上传结算。', Math.round(bytes / 1024 / 1024)));
 }
 
 // ── 工具栏 ──
@@ -2144,7 +2178,7 @@ function renderSpeechIndicator() {
   const on = !selfMuted && speechLastMs > 0
     && now - speechLastMs < SPEECH_INDICATOR_RELEASE_MS;
   const txt = $('speech-text');
-  if (txt) txt.textContent = selfMuted ? '已静音' : on ? '正在说话' : '未检测到说话';
+  if (txt) txt.textContent = selfMuted ? t('已静音') : on ? t('正在说话') : t('未检测到说话');
 }
 
 function startSpeechIndicator() {
@@ -2166,9 +2200,9 @@ function stopSpeechIndicator() {
 
 function updateMuteButton(muted) {
   // 图标由 CSS 按 .muted 切换两套矢量图，这里只改文案
-  $('mute-label').textContent = muted ? '解除静音' : '静音';
+  $('mute-label').textContent = muted ? t('解除静音') : t('静音');
   $('btn-mute').classList.toggle('muted', muted);
-  $('btn-mute').title = muted ? '麦克风已静音，点击解除' : '麦克风已开启，点击静音';
+  $('btn-mute').title = muted ? t('麦克风已静音，点击解除') : t('麦克风已开启，点击静音');
 }
 
 $('btn-mute').addEventListener('click', () => {
@@ -2176,7 +2210,7 @@ $('btn-mute').addEventListener('click', () => {
   const next = !capture.muted;
   const clickAt = performance.now();
   const applied = capture.setMuted(next);
-  if (!applied) { toast('操作过于频繁，请稍后再试'); return; }   // 500ms 防连点
+  if (!applied) { toast(t('操作过于频繁，请稍后再试')); return; }   // 500ms 防连点
   flow.setMuted(next);
   updateMuteButton(next);
   mutedMap.set(identity, next);
@@ -2196,9 +2230,9 @@ $('btn-invite').addEventListener('click', async () => {
   const code = pendingMeeting?.code ?? sessionId;
   try {
     await navigator.clipboard.writeText(code);
-    toast(`会议号 ${formatCode(code)} 已复制，发给参会人即可加入`);
+    toast(t('会议号 {0} 已复制，发给参会人即可加入', formatCode(code)));
   } catch {
-    toast(`会议号：${formatCode(code)}`);
+    toast(t('会议号：{0}', formatCode(code)));
   }
 });
 
@@ -2225,7 +2259,7 @@ async function openMicMenu() {
   const list = $('mic-menu-list');
   closePopMenus();
   list.replaceChildren(Object.assign(document.createElement('li'), {
-    className: 'pop-empty', textContent: '正在读取设备……',
+    className: 'pop-empty', textContent: t('正在读取设备……'),
   }));
   menu.hidden = false;
   $('btn-mic-menu').setAttribute('aria-expanded', 'true');
@@ -2236,7 +2270,7 @@ async function openMicMenu() {
   const current = capture?.inputDeviceId ?? selectedMicId;
   if (!inputs.length) {
     list.replaceChildren(Object.assign(document.createElement('li'), {
-      className: 'pop-empty', textContent: '未找到可用的麦克风',
+      className: 'pop-empty', textContent: t('未找到可用的麦克风'),
     }));
     return;
   }
@@ -2247,7 +2281,7 @@ async function openMicMenu() {
     b.className = `pop-item${d.deviceId === current ? ' current' : ''}`;
     b.setAttribute('role', 'menuitemradio');
     b.setAttribute('aria-checked', String(d.deviceId === current));
-    b.textContent = d.virtual ? `${d.label}（虚拟设备）` : d.label;
+    b.textContent = d.virtual ? t('{0}（虚拟设备）', d.label) : d.label;
     b.addEventListener('click', () => switchMic(d.deviceId));
     li.appendChild(b);
     return li;
@@ -2266,9 +2300,9 @@ async function switchMic(deviceId) {
     rtc?.replaceMicTrack(capture.inputTrack).catch((e) => console.warn('[rtc] 换麦同步失败', e));
     selectedMicId = deviceId;
     recordDeviceSwitch(at, fromLabel, capture.inputLabel, 'user');
-    toast(`已切换到：${capture.inputLabel || '新麦克风'}`);
+    toast(t('已切换到：{0}', capture.inputLabel || t('新麦克风')));
   } catch (e) {
-    toast(`切换麦克风失败：${e?.message ?? e}`, 3600);
+    toast(t('切换麦克风失败：{0}', e?.message ?? e), 3600);
   } finally {
     restartingInput = false;
   }
@@ -2299,7 +2333,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopMe
 
 // 主持人：结束会议（对全员生效）。/end 失败不阻断本人结算（审查 M4）。
 $('btn-end').addEventListener('click', async () => {
-  if (!confirm('确定结束会议吗？所有成员的录制都将停止并进入上传结算。')) return;
+  if (!confirm(t('确定结束会议吗？所有成员的录制都将停止并进入上传结算。'))) return;
   $('btn-end').disabled = true;
   $('btn-leave').disabled = true;
   let ended = false;
@@ -2313,13 +2347,13 @@ $('btn-end').addEventListener('click', async () => {
       await sleep(800 * (i + 1));
     }
   }
-  if (!ended) toast('结束会议请求失败：已为你离开会议并上传本人录音，会议对其他成员仍在进行。', 5000);
+  if (!ended) toast(t('结束会议请求失败：已为你离开会议并上传本人录音，会议对其他成员仍在进行。'), 5000);
   settle(ended ? 'end' : 'leave');
 });
 
 // 所有参会人：离开会议（只结束本人录音，会议对其他人继续）
 $('btn-leave').addEventListener('click', () => {
-  if (!confirm('确定离开会议吗？离开后将上传你的录音；会议对其他成员继续进行。')) return;
+  if (!confirm(t('确定离开会议吗？离开后将上传你的录音；会议对其他成员继续进行。'))) return;
   $('btn-leave').disabled = true;
   $('btn-end').disabled = true;
   settle('leave');
@@ -2376,11 +2410,11 @@ function checkClockJump() {
 function waitOrOnline(ms) {
   return new Promise((resolve) => {
     const done = () => {
-      clearTimeout(t);
+      clearTimeout(tm);
       window.removeEventListener('online', done);
       resolve();
     };
-    const t = setTimeout(done, ms);
+    const tm = setTimeout(done, ms);
     window.addEventListener('online', done);
   });
 }
@@ -2408,10 +2442,10 @@ async function putMetaWithRetry(meta) {
       return true;
     } catch (e) {
       if (e.status === 404) return false;
-      if (e.status === 401 || e.status === 403) throw new UploadAuthError('登录已失效，请重新登录后自动续传');
+      if (e.status === 401 || e.status === 403) throw new UploadAuthError(t('登录已失效，请重新登录后自动续传'));
       if (e.status && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) throw e;
       const delayMs = settleBackoffMs(round);
-      $('upload-wait').textContent = `网络异常，${Math.round(delayMs / 1000)} 秒后自动重试提交……`;
+      $('upload-wait').textContent = t('网络异常，{0} 秒后自动重试提交……', Math.round(delayMs / 1000));
       await waitOrOnline(delayMs);
     }
   }
@@ -2426,10 +2460,10 @@ async function putMetaWithRetry(meta) {
 async function settle(reason = 'leave') {
   if (settling || flow.stage !== Stage.ROOM) return;
   settling = true;
-  for (const t of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(t);
+  for (const tm of [elapsedTimer, pingTimer, uploadTimer, snapshotTimer]) clearInterval(tm);
   stopSpeechIndicator();
   showView('view-uploading');
-  $('upload-status').textContent = reason === 'server-ended' ? '会议已结束，正在保存录音……' : '正在保存录音……';
+  $('upload-status').textContent = reason === 'server-ended' ? t('会议已结束，正在保存录音……') : t('正在保存录音……');
   $('upload-wait').textContent = '';
   try {
     if (capture) await capture.stop();      // 封口分段 → onSegmentEnd 已把尾块交给 trackPut
@@ -2461,7 +2495,7 @@ async function settle(reason = 'leave') {
     await persistSnapshot();   // 上传期间关页面/崩溃也能续传
 
     flow.startSettlement();
-    $('upload-status').textContent = '正在上传录音分片……';
+    $('upload-status').textContent = t('正在上传录音分片……');
     // 已离开房间：不再有实时语音，全速补传
     const uploader = makeUploader(buffer, sessionId, speakerId);
     const r = await uploader.uploadUntilDone({
@@ -2471,17 +2505,16 @@ async function settle(reason = 'leave') {
         $('upload-done').textContent = String(done);
         $('upload-total').textContent = String(total);
         $('upload-remaining').textContent = total > done
-          ? `还剩 ${total - done} 块，请勿关闭页面` : '即将完成……';
+          ? t('还剩 {0} 块，请勿关闭页面', total - done) : t('即将完成……');
       },
       onWait: ({ delayMs }) => {
-        $('upload-wait').textContent = `网络异常，${Math.round(delayMs / 1000)} 秒后自动重试`
-          + '（录音已保存在本机；也可关闭页面，下次打开时自动续传）';
+        $('upload-wait').textContent = t('网络异常，{0} 秒后自动重试（录音已保存在本机；也可关闭页面，下次打开时自动续传）', Math.round(delayMs / 1000));
       },
       wait: waitOrOnline,
     });
     $('upload-wait').textContent = '';
 
-    $('upload-status').textContent = '正在提交元数据……';
+    $('upload-status').textContent = t('正在提交元数据……');
     const leftAt = await fetchLeftAt();
     const accepted = await putMetaWithRetry(buildMeta(true, leftAt));
     await finishAttemptStore();
@@ -2489,13 +2522,13 @@ async function settle(reason = 'leave') {
     $('upload-remaining').textContent = '';
     $('upload-status').textContent = '';
     const notes = [];
-    if (r.dropped.length) notes.push(`${r.dropped.length} 个分片被服务端拒收（会议已关闭或数据冲突）`);
-    if (!accepted) notes.push('会议在服务端已不存在');
-    $('done-note').textContent = notes.join('；');
+    if (r.dropped.length) notes.push(t('{0} 个分片被服务端拒收（会议已关闭或数据冲突）', r.dropped.length));
+    if (!accepted) notes.push(t('会议在服务端已不存在'));
+    $('done-note').textContent = notes.join(LIST_SEP);
     showView('view-done');
     teardownSession();
   } catch (e) {
-    const keep = '录音已保存在本机，重新打开页面并登录后将自动续传。';
+    const keep = t('录音已保存在本机，重新打开页面并登录后将自动续传。');
     fail(e instanceof UploadAuthError ? `${e.message}。${keep}` : `${e.message}。${keep}`);
   }
 }

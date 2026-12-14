@@ -31,7 +31,7 @@ test('§6.5 64 格全量输出（空格补 0）', () => {
   const out = r.export();
   const keys = Object.keys(out.byLanguageGenderAge);
   assert.equal(keys.length, REPORT_LANGUAGES.length * REPORT_GENDERS.length * REPORT_AGE_GROUPS.length);
-  assert.equal(keys.length, 96); // 8 语种 × 3 性别 × 4 年龄（含 other）
+  assert.equal(keys.length, 21 * 12); // 21 语种 × 3 性别 × 4 年龄（含 other）
   for (const k of keys) {
     assert.deepEqual(out.byLanguageGenderAge[k], {
       validSpeakers: 0, trackHours: 0, netSpeechHours: 0, ratio: 0,
@@ -190,7 +190,7 @@ test('§6.5 GET /api/report：无会话 → 全零但格子齐全', async () => 
     assert.equal(res.status, 200);
     const out = await res.json();
     assert.equal(out.totals.sessions, 0);
-    assert.equal(Object.keys(out.byLanguageGenderAge).length, 96);
+    assert.equal(Object.keys(out.byLanguageGenderAge).length, 21 * 12);
   } finally {
     await api.close();
   }

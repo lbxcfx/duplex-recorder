@@ -34,6 +34,8 @@ export const BUFFER = CONSTANTS.BUFFER;
 export const RECORDER = CONSTANTS.RECORDER;
 export const ALIGN = CONSTANTS.ALIGN;
 export const HEAL = CONSTANTS.HEAL;
+/** 录音语种 = 界面语言（ISO 639-1；tl = 他加禄语） */
+export const LANGUAGES = Object.freeze([...CONSTANTS.LANGUAGES]);
 export const RESAMPLE = CONSTANTS.RESAMPLE;
 export const MIX = CONSTANTS.MIX;
 export const QC = CONSTANTS.QC;

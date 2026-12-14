@@ -9,6 +9,7 @@
  * - 背压：`bufferedAmount` 超过阈值时丢弃媒体帧（参考轨允许缺口，按 loss 标注），
  *   绝不让发送缓冲在弱网下无限增长。控制消息不受影响。
  */
+import { t } from '../i18n/index.js';
 
 export const SOCKET_POLICY = Object.freeze({
   OPEN_TIMEOUT_MS: 8000,
@@ -117,14 +118,14 @@ export class RoomSocket {
   _dial(reconnect) {
     return new Promise((resolve, reject) => {
       if (this._closed) {
-        reject(new RoomSocketError('连接已关闭'));
+        reject(new RoomSocketError(t('连接已关闭')));
         return;
       }
       let ws;
       try {
         ws = new this._Ctor(this._url());
       } catch (e) {
-        reject(new RoomSocketError(`WebSocket 创建失败：${e.message}`));
+        reject(new RoomSocketError(t('WebSocket 创建失败：{0}', e.message)));
         return;
       }
       ws.binaryType = 'arraybuffer';
@@ -142,14 +143,14 @@ export class RoomSocket {
           resolve(val);
         }
       };
-      let timer = this._setTimer(() => finish(new RoomSocketError('连接超时')), SOCKET_POLICY.OPEN_TIMEOUT_MS);
+      let timer = this._setTimer(() => finish(new RoomSocketError(t('连接超时'))), SOCKET_POLICY.OPEN_TIMEOUT_MS);
 
       ws.onopen = () => {
         this._clearTimer(timer);
-        timer = this._setTimer(() => finish(new RoomSocketError('入会回执超时')), SOCKET_POLICY.JOIN_TIMEOUT_MS);
+        timer = this._setTimer(() => finish(new RoomSocketError(t('入会回执超时'))), SOCKET_POLICY.JOIN_TIMEOUT_MS);
       };
       ws.onerror = () => {
-        if (!settled) finish(new RoomSocketError('WebSocket 连接失败'));
+        if (!settled) finish(new RoomSocketError(t('WebSocket 连接失败')));
       };
       ws.onmessage = (ev) => {
         if (typeof ev.data !== 'string') {
@@ -167,7 +168,7 @@ export class RoomSocket {
             this._onStatus({ state: 'open' });
             this._onJoined(msg, { reconnect });
           } else if (msg.t === 'error') {
-            finish(new RoomSocketError(msg.message ?? '入会被拒绝', {
+            finish(new RoomSocketError(msg.message ?? t('入会被拒绝'), {
               status: msg.status ?? null, fatal: isFatalJoinStatus(msg.status),
             }));
           }
@@ -176,7 +177,7 @@ export class RoomSocket {
         this._onText(msg);
       };
       ws.onclose = () => {
-        if (!settled) finish(new RoomSocketError('连接被服务端关闭'));
+        if (!settled) finish(new RoomSocketError(t('连接被服务端关闭')));
         const wasJoined = this._joined;
         this._joined = false;
         if (this._ws === ws && wasJoined && !this._closed) this._scheduleReconnect();

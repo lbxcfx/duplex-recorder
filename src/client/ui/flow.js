@@ -7,7 +7,7 @@
  * （方案 §5.1 L-d、§6.3）。本模块把 `displayNickname` 与 `buildSpeakerMeta()`
  * 严格分离，测试对此做断言。
  */
-import { SESSION, NAMING } from '../../../contracts/index.js';
+import { SESSION, NAMING, LANGUAGES as CONTRACT_LANGUAGES } from '../../../contracts/index.js';
 
 /** @typedef {'LOGIN'|'SELFCHECK'|'ROOM'|'UPLOADING'|'DONE'|'FAILED'} UiStage */
 
@@ -51,8 +51,8 @@ export class UiFlowError extends Error {
   }
 }
 
-/** 语种白名单（方案 §6.5 的 64 格分布按语种×性别×年龄）。 */
-export const LANGUAGES = Object.freeze(['de', 'en', 'fr', 'es', 'it', 'pt', 'nl', 'pl']);
+/** 录音语种白名单（contracts/constants.json LANGUAGES；界面语言同一列表）。 */
+export const LANGUAGES = CONTRACT_LANGUAGES;
 export const GENDERS = Object.freeze(['female', 'male', 'other']);
 export const AGE_GROUPS = Object.freeze(['18-30', '31-45', '46-60', '60+']);
 export const ENVIRONMENTS = Object.freeze(['indoor', 'outdoor', 'vehicle', 'other']);

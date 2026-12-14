@@ -640,6 +640,19 @@ def sanitize(s: str) -> str
 
 ---
 
+### 前端多语言（`src/client/i18n/`）
+
+- **语言列表**：`contracts/constants.json` 的 `LANGUAGES`（21 种）同时是**录音语种**白名单和**界面语言**列表；
+  名称/书写方向见 `src/client/i18n/languages.js`（fa、ur 为从右到左）。旧数据中的 nl/pl 在报表里照常追加统计。
+- **键 = 中文原文**：中文界面不查表；其他语言一种一个文件 `locales/<code>.js`。代码里写 `t('还剩 {0} 块', n)`，
+  `index.html` 的静态文案由 `translateDom()` 按文本节点/属性查表替换；服务端错误文案经 `translateMessage()`
+  （含 `{0}` 的键按模式匹配）。缺译回退：当前语言 → 英文 → 中文。
+- **选择规则**：已保存的选择（localStorage `duplex.uiLang`）→ 浏览器语言 → 英文。右上角切换后整页刷新；
+  会中/上传中隐藏切换器。录音语种默认值：非中文界面取界面语言，中文界面仍默认德语。
+- **改文案的流程**：改完中文 → `node scripts/i18n-extract.mjs`（重写 `keys.json`）→ 给每个
+  `locales/*.js` 补译 → `node scripts/i18n-check.mjs`（缺键/多键/占位符不一致都会报）。单测 `test_i18n.mjs` 兜底。
+- 除中文、英文外的译文由机器翻译生成，建议由母语人员校对。`public/diag-mic.html`（诊断页）未做多语言。
+
 ## 6. 开发顺序与测试策略
 
 ### 6.1 顺序（依赖驱动）

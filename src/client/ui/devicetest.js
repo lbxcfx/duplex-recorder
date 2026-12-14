@@ -14,6 +14,7 @@
  */
 import { A } from '../../../contracts/index.js';
 import { powerSpectrum, bandEnergy } from './selfcheck.js';
+import { t } from '../i18n/index.js';
 
 /** 等级条段数（界面渲染用，与腾讯会议一致的 10 段）。 */
 export const METER_SEGMENTS = 10;
@@ -113,7 +114,7 @@ export function organizeDevices(devices) {
   const outputs = [];
   for (const d of devices ?? []) {
     if (!d || !d.deviceId) continue;
-    const rawLabel = d.label || (d.kind === 'audioinput' ? `麦克风 ${inputs.length + 1}` : `扬声器 ${outputs.length + 1}`);
+    const rawLabel = d.label || (d.kind === 'audioinput' ? t('麦克风 {0}', inputs.length + 1) : t('扬声器 {0}', outputs.length + 1));
     const item = {
       deviceId: d.deviceId,
       label: rawLabel,
@@ -429,8 +430,8 @@ export function isVirtualAudioDevice(label) {
  */
 export function prejoinGate({ heardVoice, speakerConfirmed }) {
   const reasons = [];
-  if (!heardVoice) reasons.push('麦克风未检测到声音：请对着麦克风说话，或更换麦克风后重新检测');
-  if (!speakerConfirmed) reasons.push('扬声器未确认：请点击"测试扬声器"，听到哔音后勾选确认；听不到请更换扬声器');
+  if (!heardVoice) reasons.push(t('麦克风未检测到声音：请对着麦克风说话，或更换麦克风后重新检测'));
+  if (!speakerConfirmed) reasons.push(t('扬声器未确认：请点击"测试扬声器"，听到哔音后勾选确认；听不到请更换扬声器'));
   return { ok: reasons.length === 0, reasons };
 }
 

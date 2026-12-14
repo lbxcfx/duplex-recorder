@@ -7,6 +7,7 @@
  * 实际能交付的分片严格等长（服务端尾块确认、manifest I4/I5 均成立）。
  */
 import { belongsToUser, isStale } from '../session/attempt.js';
+import { t } from '../i18n/index.js';
 
 /**
  * 由分段与可恢复账本生成 recording_segments（快照/结算共用）。
@@ -88,7 +89,7 @@ export async function resumeLeftover({
     wait: async (ms) => {
       rounds += 1;
       if (rounds >= maxRounds) {
-        const e = new Error('网络不可用，留待下次续传');
+        const e = new Error(t('网络不可用，留待下次续传'));
         e.deferred = true;
         throw e;
       }

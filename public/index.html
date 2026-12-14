@@ -20,23 +20,61 @@
 <link rel="modulepreload" href="/src/client/net/rtc-listen.js">
 <link rel="modulepreload" href="/src/client/playback/jitter.js">
 <link rel="modulepreload" href="/src/client/ui/micicon.js">
+<link rel="modulepreload" href="/src/client/i18n/index.js">
 <link rel="modulepreload" href="/src/client/ui/selfcheck.js">
 <link rel="modulepreload" href="/src/client/capture/worklet-protocol.js">
 <link rel="modulepreload" href="/src/client/capture/decimate.js">
 <link rel="modulepreload" href="/src/client/chunker/md5.js">
 <link rel="modulepreload" href="/src/client/capture/resample.js">
+<link rel="modulepreload" href="/src/client/i18n/languages.js">
 <link rel="preload" href="/contracts/constants.json" as="fetch" crossorigin="anonymous">
 <!-- modulepreload:end -->
+<script>
+  // 界面语言包提前并行下载（app.js 的 i18n 模块按同一规则选择语言，见 src/client/i18n/index.js）
+  (function () {
+    var L = ['zh','en','de','fr','es','pt','tr','id','ja','it','fa','hi','af','ms','sw','bn','ur','my','km','tl','lo'];
+    var alias = { fil: 'tl', 'in': 'id' };
+    var lang = null;
+    try { lang = localStorage.getItem('duplex.uiLang'); } catch (e) {}
+    if (L.indexOf(lang) < 0) {
+      lang = 'en';
+      var prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language];
+      for (var i = 0; i < prefs.length; i++) {
+        var b = String(prefs[i] || '').toLowerCase().split(/[-_]/)[0];
+        b = alias[b] || b;
+        if (L.indexOf(b) >= 0) { lang = b; break; }
+      }
+    }
+    window.__uiLang = lang;
+    var add = function (code) {
+      var l = document.createElement('link');
+      l.rel = 'modulepreload'; l.href = '/src/client/i18n/locales/' + code + '.js';
+      document.head.appendChild(l);
+    };
+    if (lang !== 'zh') { add(lang); if (lang !== 'en') add('en'); }
+  })();
+</script>
 </head>
 <body class="booting">
 <!-- 启动遮罩：模块未加载完之前按钮不可点（否则手机慢网下点"注册"毫无反应）。app.js 启动完成后移除 -->
 <div id="boot-note" class="boot-note" role="status">页面加载中，请稍候……</div>
 <script>
-  setTimeout(function () {
-    if (!document.body.classList.contains('booting')) return;
-    document.getElementById('boot-note').textContent = '网络较慢，仍在加载……若超过 1 分钟无响应，请刷新页面';
-  }, 10000);
+  (function () {
+    var zh = window.__uiLang === 'zh';
+    var note = document.getElementById('boot-note');
+    if (!zh) note.textContent = 'Loading, please wait…';
+    setTimeout(function () {
+      if (!document.body.classList.contains('booting')) return;
+      note.textContent = zh ? '网络较慢，仍在加载……若超过 1 分钟无响应，请刷新页面'
+        : 'Slow network, still loading… If nothing happens within 1 minute, please refresh the page.';
+    }, 10000);
+  })();
 </script>
+<!-- 界面语言切换（选项由 app.js 生成；会中/上传中隐藏） -->
+<div id="lang-switch" class="lang-switch" hidden>
+  <span class="lang-ico" aria-hidden="true">🌐</span>
+  <select id="ui-lang" aria-label="界面语言"></select>
+</div>
 
 <!-- ═══════════ 账号：登录 / 注册（单卡片居中） ═══════════ -->
 <div id="view-auth" class="view auth-view">
@@ -83,12 +121,7 @@
       </label>
       <div class="form-grid">
         <label>语种
-          <select id="reg-language">
-            <option value="de">德语 de</option><option value="en">英语 en</option>
-            <option value="fr">法语 fr</option><option value="es">西班牙语 es</option>
-            <option value="it">意大利语 it</option><option value="pt">葡萄牙语 pt</option>
-            <option value="nl">荷兰语 nl</option><option value="pl">波兰语 pl</option>
-          </select>
+          <select id="reg-language"><!-- 选项由 app.js 按 contracts LANGUAGES 生成 --></select>
         </label>
         <label>性别
           <select id="reg-gender">
@@ -178,12 +211,7 @@
         </select>
       </div>
       <div class="field-row"><span class="field-label">语种</span>
-        <select id="sch-language">
-          <option value="de">德语 de</option><option value="en">英语 en</option>
-          <option value="fr">法语 fr</option><option value="es">西班牙语 es</option>
-          <option value="it">意大利语 it</option><option value="pt">葡萄牙语 pt</option>
-          <option value="nl">荷兰语 nl</option><option value="pl">波兰语 pl</option>
-        </select>
+        <select id="sch-language"><!-- 选项由 app.js 按 contracts LANGUAGES 生成 --></select>
       </div>
       <div class="field-row"><span class="field-label">描述</span>
         <textarea id="sch-desc" rows="2" maxlength="500" placeholder="添加会议描述（选填，仅门户展示）"></textarea>

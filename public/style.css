@@ -659,3 +659,21 @@ body.booting button { opacity: .55; }
 /* 结算上传：醒目提示不要关页面（离会后直接关页会丢尾块与元数据） */
 .upload-warn { color: #b45309; font-weight: 600; font-size: 1.05rem; margin: .4rem 0; }
 .upload-warn-sub { color: #b45309; margin: .2rem 0 .6rem; }
+
+/* ── 界面语言切换（右上角；会中/上传中隐藏） ── */
+.lang-switch {
+  position: fixed; top: 12px; right: 12px; z-index: 90;   /* 低于弹窗遮罩（100） */
+  display: flex; align-items: center; gap: 4px;
+  padding: 2px 4px 2px 10px; border: 1px solid var(--line); border-radius: 18px;
+  background: rgba(255, 255, 255, .92); box-shadow: var(--shadow);
+}
+.lang-switch select {
+  width: auto; max-width: 11em; padding: 4px 6px; border: 0; background: transparent; font-size: 13px;
+}
+.lang-ico { font-size: 14px; }
+[dir="rtl"] .lang-switch { right: auto; left: 12px; }
+/* 窄屏：不悬浮（会压住卡片/顶栏），作为页面顶部一行放在右侧 */
+@media (max-width: 760px) {
+  .lang-switch { position: static; width: fit-content; margin: 8px 12px 0 auto; box-shadow: none; }
+  [dir="rtl"] .lang-switch { margin: 8px auto 0 12px; }
+}
