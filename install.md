@@ -624,6 +624,39 @@ rsync -a /srv/duplex/delivery/ <备份目标>/delivery/
 
 **保留策略需要业务确认**：原始数据（raw/ref）是否在交付验收后删除或转冷存储、保留多久，应与第 2 节的隐私承诺一致。确定前不要自动删除。
 
+### 9.1 归档到阿里云 OSS
+
+方案：录音与流水线仍在本地处理；每场会议经流水线处理后（交付成功或被阻断），把原始数据（`raw/`、`ref/`、manifest）与交付物上传到 OSS，逐个核对 MD5，归档满 7 天后再删除本地副本。
+
+**① 权限策略**（RAM 控制台 → 权限管理 → 权限策略 → 创建，脚本编辑，名称 `DuplexAudioOssRW`）。只允许读写这一个 bucket，**不含删除权限**——服务器被入侵也删不掉已归档数据：
+
+```json
+{
+  "Version": "1",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["oss:ListObjects", "oss:GetBucketInfo"],
+      "Resource": ["acs:oss:*:*:duplex-audio"] },
+    { "Effect": "Allow", "Action": ["oss:PutObject", "oss:GetObject", "oss:AbortMultipartUpload", "oss:ListParts"],
+      "Resource": ["acs:oss:*:*:duplex-audio/*"] }
+  ]
+}
+```
+
+**② 凭证**：
+- ECS 云服务器：给实例绑定 RAM 角色（信任主体为云服务器 ECS），授予上面的策略，服务器上不存密钥。
+- **轻量应用服务器**（本部署）不支持绑定实例 RAM 角色：建 RAM 用户（只开 OpenAPI 访问、不开控制台登录），授予上面的策略，创建 AccessKey，由管理员手工写入 `/etc/duplex-recorder/oss.env`（模板见 `deploy/oss.env.example`）：
+
+```bash
+sudo install -m 600 -o root -g root deploy/oss.env.example /etc/duplex-recorder/oss.env
+sudo nano /etc/duplex-recorder/oss.env     # 填 OSS_ACCESS_KEY_ID / OSS_ACCESS_KEY_SECRET
+```
+
+该文件只有 root 可读，由 systemd 以 `EnvironmentFile=` 读入；**不得提交到仓库**，也不要贴到聊天/工单里。AccessKey 建议每几个月在 RAM 控制台轮换一次（新建 → 更新文件 → 停用旧 Key）。
+
+**③ 依赖**：`.venv/bin/pip install "oss2>=2.18"`（或 `pip install -e .[archive]`）。
+
+**④ 连通性自检**（实测新加坡 → 杭州约 15 MB/s）：写入、读回内容一致、删除应被拒绝、写其他 bucket 应被拒绝。
+
 **磁盘满的后果**：分片上传失败（客户端会在本地缓冲并重试），参考轨无法落盘（缺口标为 loss）。务必配置第 10 节的磁盘告警。
 
 ---
