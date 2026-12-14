@@ -30,7 +30,6 @@ export const CONSENT_EN = {
   "{0} 必填": "{0} is required",
   "{0} 长度须为 {1}–{2} 字符": "{0} must be {1}–{2} characters",
   "身份证号格式不正确（须为 18 位大陆身份证号）": "Invalid ID number (an 18-digit mainland China ID number is required)",
-  "ID No. 须为 2–32 位可打印字符": "ID No. must be 2–32 printable characters",
   "联系电话格式不正确": "Invalid phone number",
   "signature_png 必填": "signature_png is required",
   "signature_png 不是合法 base64": "signature_png is not valid base64",

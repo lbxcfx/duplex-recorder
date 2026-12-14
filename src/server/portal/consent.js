@@ -51,7 +51,7 @@ export function isValidCnIdNo(s) {
 
 /**
  * 校验并归一化个人信息字段（全部手动填写）。抛 HttpError(400)。
- * @param {'zh'|'en'} lang 协议文本版本（决定身份证号校验严格度）
+ * @param {'zh'|'en'} lang 协议文本版本（zh 校验大陆身份证格式；en 证件号只限长度）
  * @param {object} fields
  * @returns {{name:string, id_no:string, phone:string, address:string}}
  */
@@ -69,11 +69,9 @@ export function validateConsentFields(lang, fields) {
   };
   const name = str('name', CONSENT.NAME_MAX_LEN, 2);
   const idNo = str('id_no', CONSENT.ID_NO_MAX_LEN, 2);
+  // 仅中文版强制 18 位大陆身份证校验位；其他地区证件格式不一，暂不校验格式（需求方 2026-12-14）
   if (lang === 'zh' && !isValidCnIdNo(idNo)) {
     throw new HttpError(400, '身份证号格式不正确（须为 18 位大陆身份证号）');
-  }
-  if (lang !== 'zh' && !/^[\x20-\x7e]{2,32}$/.test(idNo)) {
-    throw new HttpError(400, 'ID No. 须为 2–32 位可打印字符');
   }
   const phone = str('phone', CONSENT.PHONE_MAX_LEN);
   if (!/^\+?[0-9][0-9 \-]{3,19}$/.test(phone)) {
