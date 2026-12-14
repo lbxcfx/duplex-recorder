@@ -1,0 +1,9 @@
+[Unit]
+Description=每 30 分钟归档已处理的会议到 OSS
+
+[Timer]
+OnCalendar=*:05,35
+Persistent=true
+
+[Install]
+WantedBy=timers.target

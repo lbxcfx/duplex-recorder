@@ -657,6 +657,29 @@ sudo nano /etc/duplex-recorder/oss.env     # 填 OSS_ACCESS_KEY_ID / OSS_ACCESS_
 
 **④ 连通性自检**（实测新加坡 → 杭州约 15 MB/s）：写入、读回内容一致、删除应被拒绝、写其他 bucket 应被拒绝。
 
+**⑤ 定时归档**（`scripts/oss_archive.py`，每 30 分钟，`deploy/duplex-archive.{service,timer}`）：
+
+```bash
+sudo cp deploy/duplex-archive.service deploy/duplex-archive.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now duplex-archive.timer
+```
+
+每次运行：① 流水线已出结果（`.ok` / `.blocked`）且未归档的会议 → 上传（同名同 MD5 的对象跳过）→ 逐个 HEAD 核对大小与 MD5 → 最后写 `sessions/<sid>/ARCHIVE.json` 并在本地记 `<sid>.archived`；② 归档满 7 天的会议 → 再次核对 OSS 与本地 MD5，全部一致才删除本地 `raw/`、`ref/` 与交付音频（manifest、流水线结果保留），记 `<sid>.purged`；任一不符则本场一个文件都不删；③ 状态文件（`*.wal.json`）快照到 `system/wal/<日期>/<小时>/`。
+
+OSS 目录：`sessions/<sid>/{raw,ref,delivery,pipeline}/…`、`manifest.json`、`ARCHIVE.json`。
+
+手动命令（以服务身份运行，凭证由 systemd 读入）：
+
+```bash
+RUN="sudo systemd-run --quiet --wait --pipe --uid=admin --gid=admin -p WorkingDirectory=$PWD \
+     -p EnvironmentFile=/etc/duplex-recorder/oss.env .venv/bin/python scripts/oss_archive.py --store $PWD/data"
+$RUN status                              # 每场：流水线结果 / 已归档 / 已删本地
+$RUN backup-pending                      # 尚未处理完的会议原始数据先传一份（不删本地）
+$RUN restore <sid> --to /tmp/restore     # 从 OSS 恢复并逐个核对 MD5
+```
+
+已删本地副本的会议需要重跑流水线时：先 `restore`，把 `raw/`、`ref/` 放回 `data/raw/<sid>/`、`data/ref/<sid>/`，删掉 `pipeline-state/<sid>.{ok,blocked,archived,purged}` 再触发流水线。
+
 **磁盘满的后果**：分片上传失败（客户端会在本地缓冲并重试），参考轨无法落盘（缺口标为 loss）。务必配置第 10 节的磁盘告警。
 
 ---
