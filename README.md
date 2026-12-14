@@ -1,5 +1,7 @@
 # duplex-recorder · 多说话人全双工音频采集系统
 
+> **采集人员请看：[使用说明](docs/USER_GUIDE.md)**（注册、设备检测、会中要求、上传）。
+
 面向**多人同时说话**场景的采集与归档系统：浏览器端把每台设备的麦克风录音、按说话人切片上传，服务端维护统一的房间时间轴与闭麦时间线，离线流水线把散落的说话人分片还原成连续轨道，最终产出**可直接用于标注的数据集**。
 
 基线文档：[`docs/product-spec-v3.0.md`](docs/product-spec-v3.0.md)（产品方案 v3.0）。全部常量、协议、manifest 字段以 [`contracts/constants.json`](contracts/constants.json) 为唯一真相源，代码中不允许硬编码。
