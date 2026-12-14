@@ -667,6 +667,8 @@ def sanitize(s: str) -> str
   页脚含 `consent_id` 与校验码 `sha256(id|signed_at|name|id_no)[:10]`，运维可按同公式复核 PDF 未被替换。
 - **存储**：`<CONSENT_ROOT>/<sid>/<uid>.{json,pdf,sign.png}`（0700/0600），与录音数据、交付目录、
   OSS 数据集前缀物理隔离；Node 侧目录即数据库（启动扫描恢复）。
+  `oss_archive.py backup-consents` 把 PDF 备份到 OSS `consents/<sid>/<音频保存名称>_<姓名>.pdf`
+  （独立前缀；以远端 HEAD 判幂等；本地为法律凭证永久保留）。
 - **API**：`/api/consent/{status,doc,mine,sign,pdf/:sid}`（Bearer）+ `/api/consent/list`（运维）。
 - **测试**：`tests/unit/test_consent.mjs`（校验/资格/持久化/HTTP 全链路）+
   `tests/integration/test_consent_pdf.py`（PDF 合成，缺 reportlab 自动跳过）。

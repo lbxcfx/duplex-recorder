@@ -666,7 +666,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now duplex-archive.timer
 
 每次运行：① 流水线已出结果（`.ok` / `.blocked`）且未归档的会议 → 上传（同名同 MD5 的对象跳过）→ 逐个 HEAD 核对大小与 MD5 → 最后写 `sessions/<sid>/ARCHIVE.json` 并在本地记 `<sid>.archived`；② 归档满 7 天的会议 → 再次核对 OSS 与本地 MD5，全部一致才删除本地 `raw/`、`ref/` 与交付音频（manifest、流水线结果保留），记 `<sid>.purged`；任一不符则本场一个文件都不删；③ 状态文件（`*.wal.json`）快照到 `system/wal/<日期>/<小时>/`。
 
-OSS 目录：`sessions/<sid>/{raw,ref,delivery,pipeline}/…`、`manifest.json`、`ARCHIVE.json`。
+OSS 目录：`sessions/<sid>/{raw,ref,delivery,pipeline}/…`、`manifest.json`、`ARCHIVE.json`；
+授权书单独放 `consents/<sid>/{音频保存名称}_{签署人姓名}.pdf`（与数据集前缀分开，避免身份信息混入交付归档）。
 
 手动命令（以服务身份运行，凭证由 systemd 读入）：
 
@@ -725,6 +726,10 @@ sudo systemctl restart duplex-recorder
 /srv/duplex/consents/<session_id>/<user_id>.pdf     合成协议（页脚含校验码）
 /srv/duplex/consents/<session_id>/<user_id>.sign.png 手写签名原件
 ```
+
+**OSS 备份**（`duplex-archive.timer` 每 30 分钟顺带执行，也可手动 `backup-consents`）：
+PDF 上传到 `consents/<sid>/<音频保存名称>_<签署人姓名>.pdf`——与该场交付分轨同名加姓名后缀，
+一人多轨则每轨一份；manifest 未产出时本轮跳过、下轮重试；本地原件永久保留（法律凭证不以 OSS 为准）。
 
 **核对与查询**：
 

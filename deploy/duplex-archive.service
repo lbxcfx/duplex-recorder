@@ -10,6 +10,6 @@ Group=admin
 WorkingDirectory=/home/admin/duplex-recorder
 # 凭证文件 root:root 600，由 systemd 读入环境变量，不落在仓库里
 EnvironmentFile=/etc/duplex-recorder/oss.env
-ExecStart=/home/admin/duplex-recorder/.venv/bin/python scripts/oss_archive.py --store /home/admin/duplex-recorder/data --delivery /srv/duplex/delivery --state /srv/duplex/pipeline-state run
+ExecStart=/home/admin/duplex-recorder/.venv/bin/python scripts/oss_archive.py --store /home/admin/duplex-recorder/data --delivery /srv/duplex/delivery --state /srv/duplex/pipeline-state --consents /srv/duplex/consents run
 Nice=10
 IOSchedulingClass=idle

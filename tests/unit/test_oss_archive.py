@@ -152,3 +152,50 @@ def test_session_files_rejects_path_traversal(tmp_path):
         [{"relative_path": "../../etc/passwd"}, {"relative_path": f"tracks/{SID}/t.wav"}]))
     keys = [k for k, _ in oa.session_files(p, SID)]
     assert not any("passwd" in k for k in keys)
+
+
+def make_consent_env(tmp_path, with_manifest=True):
+    store, delivery, state = tmp_path / "data", tmp_path / "delivery", tmp_path / "state"
+    (store / "manifests").mkdir(parents=True)
+    state.mkdir(parents=True)
+    consents = tmp_path / "consents" / SID / "usr_000042"
+    consents.mkdir(parents=True)
+    (tmp_path / "data/manifests").rmdir()
+    (store / "manifests").mkdir(parents=True, exist_ok=True)
+    if with_manifest:
+        (store / "manifests" / f"{SID}.json").write_text(json.dumps({
+            "session_id": SID, "topic": "WebRTC 实测", "record_time": "20261213120405",
+            "speakers": [
+                {"speaker_id": "spk_000007_abc", "identity": "u_usr_000042_dev1"},
+                {"speaker_id": "spk_000008_def", "identity": "u_usr_000099_dev1"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+    rec = tmp_path / "consents" / SID / "usr_000042.json"
+    rec.write_text(json.dumps({"user_id": "usr_000042", "fields": {"name": "王小明"}}), encoding="utf-8")
+    (tmp_path / "consents" / SID / "usr_000042.pdf").write_bytes(b"%PDF-1.4 consent" * 100)
+    return oa.Paths(store, delivery, state, tmp_path / "consents")
+
+
+def test_backup_consents_命名与幂等(tmp_path):
+    p = make_consent_env(tmp_path)
+    b = FakeBucket()
+    r1 = oa.backup_consents(b, p)
+    assert r1["uploaded"] == 1 and r1["sessions"] == 1
+    key = f"consents/{SID}/WebRTC_实测_spk_000007_abc_20261213120405_王小明.pdf"
+    assert key in b.objects, list(b.objects)
+    puts_after = b.puts
+    r2 = oa.backup_consents(b, p)
+    assert r2["uploaded"] == 0 and r2["skipped"] == 1
+    assert b.puts == puts_after, "标记一致时不应重复上传"
+    # 标记丢失也能靠 HEAD 幂等
+    (p.state / f"{SID}.consents.json").unlink()
+    r3 = oa.backup_consents(b, p)
+    assert r3["uploaded"] == 0 and r3["skipped"] == 1
+
+
+def test_backup_consents_manifest未产出则等待(tmp_path):
+    p = make_consent_env(tmp_path, with_manifest=False)
+    b = FakeBucket()
+    r = oa.backup_consents(b, p)
+    assert r["pending"] == 1 and r["uploaded"] == 0 and not b.objects
+    assert not (p.state / f"{SID}.consents.json").exists()

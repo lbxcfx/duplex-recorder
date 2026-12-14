@@ -11,6 +11,7 @@ OSS 目录（每场会议一个前缀）：
     sessions/<sid>/delivery/<交付相对路径>            ← 交付目录（按 path_mapping 列出的文件）
     sessions/<sid>/pipeline/result.json|stderr.txt    ← 流水线结果
     sessions/<sid>/ARCHIVE.json                       ← 归档索引（最后写入 = 本场归档完成标记）
+    consents/<sid>/<音频保存名称>_<签署人姓名>.pdf     ← 数据采集授权书（install.md §9.2）
     system/wal/<YYYY-MM-DD>/<HH>/*.wal.json           ← 会话/账号/预定等状态快照（每小时）
 
 安全约束：
@@ -39,6 +40,13 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+# 复用流水线命名（与交付音频文件名严格一致：{topic}_{speaker_id}_{record_time}）
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from src.pipeline.naming import sanitize, sanitize_topic  # noqa: E402
+from contracts import NAMING  # noqa: E402
 
 RETENTION_DAYS = 7
 INDEX_NAME = "ARCHIVE.json"
@@ -113,10 +121,12 @@ class Paths:
     store: Path       # STORE_ROOT（data/）
     delivery: Path    # 交付目录
     state: Path       # 流水线状态目录
+    consents: "Path | None" = None   # 授权书目录（CONSENT_ROOT）
 
     @classmethod
     def from_args(cls, a) -> "Paths":
-        return cls(Path(a.store), Path(a.delivery), Path(a.state))
+        return cls(Path(a.store), Path(a.delivery), Path(a.state),
+                   Path(getattr(a, "consents", None) or os.environ.get("CONSENT_ROOT", "/srv/duplex/consents")))
 
 
 def session_files(p: Paths, sid: str) -> list[tuple[str, Path]]:
@@ -242,6 +252,95 @@ def backup_pending(bucket, p: Paths) -> int:
     return n
 
 
+def _track_stems(p: Paths, sid: str, uid: str) -> list[str]:
+    """该用户在本场会议对应的交付分轨文件名主干（与 tracks/*.wav 去后缀一致）。
+
+    manifest 未产出（会议尚未 CLOSED）时返回 []，本轮跳过、下轮重试——
+    避免先按回退名上传、manifest 出来后再按音频名重复上传，留下孤儿对象。
+    """
+    mf = p.store / "manifests" / f"{sid}.json"
+    if not mf.is_file():
+        return []
+    try:
+        m = json.loads(mf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    base = f"u_{uid}"
+    out = []
+    for sp in m.get("speakers") or []:
+        ident = str(sp.get("identity") or "")
+        if ident != base and not ident.startswith(base + "_"):
+            continue
+        try:
+            stem = NAMING["TRACK_PATTERN"].format(
+                topic=sanitize_topic(m.get("topic") or sid),
+                speaker_id=sanitize(str(sp.get("speaker_id") or "")),
+                record_time=sanitize(str(m.get("record_time") or "")),
+            )
+        except ValueError:
+            continue
+        out.append(stem[:-4] if stem.endswith(".wav") else stem)
+    return out
+
+
+def backup_consents(bucket, p: Paths) -> dict:
+    """授权书 PDF 上传到独立前缀 consents/<sid>/（不与数据集 sessions/ 混放）。
+
+    命名 = 音频保存名称 + 签署人姓名（需求方 2026-12-14）：
+      consents/<sid>/{topic}_{speaker_id}_{record_time}_{name}.pdf
+    一人多轨（同场多设备）→ 每条分轨同名各存一份；本地原件始终保留（法律凭证）。
+    幂等：远端同名同 MD5 跳过；<state>/<sid>.consents.json 记录已传映射，整场一致则不再逐个 HEAD。
+    """
+    stats = {"files": 0, "uploaded": 0, "skipped": 0, "pending": 0, "sessions": 0}
+    if not p.consents or not p.consents.is_dir():
+        return stats
+    for cdir in sorted(p.consents.iterdir()):
+        if not cdir.is_dir():
+            continue
+        sid = cdir.name
+        marker = p.state / f"{sid}.consents.json"
+        current: dict[str, str] = {}
+        changed = False
+        for rec in sorted(cdir.glob("*.json")):
+            try:
+                record = json.loads(rec.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            pdf = cdir / f"{record.get('user_id', rec.stem)}.pdf"
+            if not pdf.is_file():
+                continue
+            uid = str(record.get("user_id") or rec.stem)
+            try:
+                name = sanitize(str((record.get("fields") or {}).get("name") or ""))
+            except ValueError:
+                name = "name"
+            stems = _track_stems(p, sid, uid)
+            if not stems:
+                stats["pending"] += 1   # manifest 未产出或该用户无分轨：下轮再试
+                continue
+            size, md5 = pdf.stat().st_size, md5_file(pdf)
+            for stem in stems:
+                key = f"consents/{sid}/{stem}_{name}.pdf"
+                current[key] = md5
+                # 以远端为准判幂等（标记文件仅作审计）：标记丢失也不会重复上传
+                if bucket.head(key) == (size, md5):
+                    stats["skipped"] += 1
+                    continue
+                bucket.put_file(key, pdf, md5)
+                if bucket.head(key) != (size, md5):
+                    raise RuntimeError(f"授权书归档核对失败：{key}")
+                stats["uploaded"] += 1
+                stats["files"] += 1
+                changed = True
+        if current and (changed or not marker.is_file()):
+            marker.write_text(json.dumps(
+                {"uploaded": current, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, ensure_ascii=False),
+                encoding="utf-8")
+        if current:
+            stats["sessions"] += 1
+    return stats
+
+
 def backup_wal(bucket, p: Paths) -> int:
     stamp = time.strftime("%Y-%m-%d/%H")
     n = 0
@@ -323,11 +422,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--store", default=os.environ.get("STORE_ROOT", "data"))
     ap.add_argument("--delivery", default="/srv/duplex/delivery")
     ap.add_argument("--state", default="/srv/duplex/pipeline-state")
+    ap.add_argument("--consents", default=os.environ.get("CONSENT_ROOT", "/srv/duplex/consents"))
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("run")
     a1 = sub.add_parser("archive"); a1.add_argument("--only")
     sub.add_parser("backup-pending")
     sub.add_parser("backup-wal")
+    sub.add_parser("backup-consents")
     c = sub.add_parser("cleanup")
     c.add_argument("--retention-days", type=float, default=RETENTION_DAYS)
     c.add_argument("--only")
@@ -341,12 +442,18 @@ def main(argv: list[str] | None = None) -> int:
         archive_all(bucket, p)
         cleanup(bucket, p, RETENTION_DAYS)
         backup_wal(bucket, p)
+        cs = backup_consents(bucket, p)
+        if cs["uploaded"] or cs["pending"]:
+            log(f"授权书归档：新传 {cs['uploaded']}，已存在 {cs['skipped']}，待 manifest {cs['pending']}")
     elif args.cmd == "archive":
         archive_all(bucket, p, args.only)
     elif args.cmd == "backup-pending":
         backup_pending(bucket, p)
     elif args.cmd == "backup-wal":
         log(f"状态快照：{backup_wal(bucket, p)} 个文件")
+    elif args.cmd == "backup-consents":
+        cs = backup_consents(bucket, p)
+        log(f"授权书归档：{json.dumps(cs, ensure_ascii=False)}")
     elif args.cmd == "cleanup":
         cleanup(bucket, p, args.retention_days, args.only)
     elif args.cmd == "restore":
