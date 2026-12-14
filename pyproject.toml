@@ -17,6 +17,8 @@ dependencies = [
 test = ["pytest>=7"]
 # 归档到阿里云 OSS（install.md §9.1）
 archive = ["oss2>=2.18"]
+# 授权协议 PDF 合成（install.md §9.2）
+consent = ["reportlab>=4"]
 
 [tool.setuptools]
 packages = [

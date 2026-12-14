@@ -17,6 +17,10 @@ venv/
 build/
 dist/
 
+# ── 法务文件（公开仓库禁止）：授权协议原件 docx 与逐字提取件 ──
+*.docx
+deploy/consent-docs.json
+
 # ── 编辑器 / 系统 ──
 .vscode/
 .idea/

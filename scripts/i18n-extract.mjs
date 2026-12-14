@@ -174,7 +174,10 @@ function fromHtml(keys) {
 
 /** 3. 服务端会显示在页面上的错误文案 */
 function fromServer(keys) {
-  const files = [...walk(join(ROOT, 'src/server/portal')), join(ROOT, 'src/server/api/server.js')];
+  // portal/consent.js 除外：授权流程文案仅中/英两种、跟随协议文本语言渲染（consent-strings.js），
+  // 不进界面主键清单
+  const files = [...walk(join(ROOT, 'src/server/portal'))
+    .filter((f) => !f.endsWith('consent.js')), join(ROOT, 'src/server/api/server.js')];
   for (const f of files) {
     const src = readFileSync(f, 'utf8');
     for (const lit of jsLiterals(src)) {

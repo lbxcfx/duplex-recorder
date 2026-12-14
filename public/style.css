@@ -677,3 +677,35 @@ body.booting button { opacity: .55; }
   .lang-switch { position: static; width: fit-content; margin: 8px 12px 0 auto; box-shadow: none; }
   [dir="rtl"] .lang-switch { margin: 8px auto 0 12px; }
 }
+
+/* ── 数据采集授权协议弹窗 ── */
+.consent-modal { max-width: 640px; }
+.consent-doc-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 6px; font-size: 13px; color: var(--text-2);
+}
+.consent-doc {
+  max-height: 34vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--line); border-radius: 6px; background: #fafbfc;
+  padding: 10px 12px; font-size: 13px; line-height: 1.75; margin-bottom: 8px;
+}
+.consent-doc p { margin: 5px 0; }
+.consent-doc .consent-title { text-align: center; font-weight: 700; font-size: 15px; margin: 2px 0 10px; }
+.consent-doc .consent-note { color: var(--text-2); font-size: 12px; }
+.consent-fields { margin: 10px 0; }
+.btn-mini { width: auto; padding: 3px 12px; font-size: 12px; }
+.sign-box { margin: 8px 0; }
+.sign-label { font-size: 13px; color: var(--text-2); margin-bottom: 4px; }
+#consent-sign-canvas {
+  display: block; width: 100%; height: 160px; background: #fff;
+  border: 1px dashed #9aa0a6; border-radius: 6px; touch-action: none; cursor: crosshair;
+}
+.sign-box .btn-mini { margin-top: 6px; }
+.consent-desktop-note {
+  font-size: 13px; color: var(--orange); background: rgba(255, 136, 0, .08);
+  border-radius: 6px; padding: 8px 10px;
+}
+.consent-done {
+  flex: none; font-size: 12px; color: var(--green);
+  border: 1px solid var(--green); border-radius: 12px; padding: 1px 8px; margin-inline-start: 6px;
+}

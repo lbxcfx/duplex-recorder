@@ -49,6 +49,18 @@
     "MAX_SEC": 14400
   },
 
+  "CONSENT": {
+    "_comment": "会议数据采集授权协议（每场会议每人签一份）。文本模板来自法务 docx，逐字不改；协议改版须升 DOC_VERSION 并重新提取模板。",
+    "DOC_VERSION": "v1.0",
+    "NAME_MAX_LEN": 32,
+    "ID_NO_MAX_LEN": 32,
+    "PHONE_MAX_LEN": 20,
+    "ADDR_MIN_LEN": 5,
+    "ADDR_MAX_LEN": 120,
+    "MAX_SIGNATURE_BYTES": 400000,
+    "ALLOW_DESKTOP_SIGN": false
+  },
+
   "MUTE": {
     "DEBOUNCE_MS": 500,
     "BOUNDARY_EXCLUSION_MS": 200,

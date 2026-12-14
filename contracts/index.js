@@ -43,6 +43,7 @@ export const BIAS = CONSTANTS.BIAS;
 export const NAMING = CONSTANTS.NAMING;
 export const RTT = CONSTANTS.RTT;
 export const PORTAL = CONSTANTS.PORTAL;
+export const CONSENT = CONSTANTS.CONSENT;
 
 /** manifest 结构版本（v3.1：交付 48k、参考轨 16k；字段 target_samples 取代 target_samples_16k） */
 export const MANIFEST_SCHEMA_VERSION = '2.0';

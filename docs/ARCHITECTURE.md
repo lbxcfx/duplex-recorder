@@ -653,6 +653,24 @@ def sanitize(s: str) -> str
   `locales/*.js` 补译 → `node scripts/i18n-check.mjs`（缺键/多键/占位符不一致都会报）。单测 `test_i18n.mjs` 兜底。
 - 除中文、英文外的译文由机器翻译生成，建议由母语人员校对。`public/diag-mic.html`（诊断页）未做多语言。
 
+### 数据采集授权协议（`src/server/portal/consent.js`）
+
+- **粒度**：每场会议 × 每位参会人一份；会议进入 CLOSING/UPLOADING/CLOSED 后可签，重复签 409。
+- **内容**：阅读文本（滚到底才能勾选）→ 手动填写姓名/身份证号/联系电话/常住地址（不从账号带出）
+  → 手机手写签名（`sign_device` 申报 + 服务端按 `CONSENT.ALLOW_DESKTOP_SIGN` 把关，默认仅触屏）。
+- **文本**：法务 docx 在仓库外；`scripts/extract_consent_docs.py` 逐字提取为 `deploy/consent-docs.json`
+  （gitignore）。改版须升 `CONSENT.DOC_VERSION`。中文版强制 18 位身份证校验位，英文版放行可打印字符。
+  **授权流程仅中/英两种文本**，且表单标签/提示/服务端报错一律跟随**协议文本语言**
+  （`src/client/i18n/consent-strings.js`，不进界面主键清单、不做其余 19 语言翻译）：
+  签中文版即全中文界面，签英文版即全英文界面，与站点界面语言无关。
+- **合成**：`scripts/render_consent.py`（reportlab）把字段与签名 PNG 填入模板版式，产出 A4 PDF；
+  页脚含 `consent_id` 与校验码 `sha256(id|signed_at|name|id_no)[:10]`，运维可按同公式复核 PDF 未被替换。
+- **存储**：`<CONSENT_ROOT>/<sid>/<uid>.{json,pdf,sign.png}`（0700/0600），与录音数据、交付目录、
+  OSS 数据集前缀物理隔离；Node 侧目录即数据库（启动扫描恢复）。
+- **API**：`/api/consent/{status,doc,mine,sign,pdf/:sid}`（Bearer）+ `/api/consent/list`（运维）。
+- **测试**：`tests/unit/test_consent.mjs`（校验/资格/持久化/HTTP 全链路）+
+  `tests/integration/test_consent_pdf.py`（PDF 合成，缺 reportlab 自动跳过）。
+
 ## 6. 开发顺序与测试策略
 
 ### 6.1 顺序（依赖驱动）

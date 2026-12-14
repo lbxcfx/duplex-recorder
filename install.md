@@ -682,6 +682,61 @@ $RUN restore <sid> --to /tmp/restore     # 从 OSS 恢复并逐个核对 MD5
 
 **磁盘满的后果**：分片上传失败（客户端会在本地缓冲并重试），参考轨无法落盘（缺口标为 loss）。务必配置第 10 节的磁盘告警。
 
+### 9.2 数据采集授权协议（consent）
+
+每场会议每位参会人签署一份《语音数据录制与授权声明书》：会议结束后在「我的会议」点 [授权]，
+阅读文本 → 手动填写姓名/身份证号/联系电话/常住地址 → 手机手写签名 → 服务端合成 PDF 存证。
+中国大陆默认中文版，其他默认英文版（页面可切换，记录实际签署版本）。
+
+**依赖与模板（一次性）**：
+
+```bash
+source .venv/bin/activate
+pip install reportlab                      # 或 pip install -e ".[consent]"
+
+# 法务 docx 放在仓库外（公开仓库禁止），逐字提取为签署模板：
+python3 scripts/extract_consent_docs.py \
+    /srv/duplex/consent-src/语音数据录制与授权声明书.docx \
+    /srv/duplex/consent-src/VoiceDataRecordingandAuthorizationStatement.docx
+# → deploy/consent-docs.json（已 .gitignore；法务改版后重跑并升 CONSENT.DOC_VERSION）
+```
+
+模板缺失时服务照常运行，仅签署功能禁用（启动日志会提示）。
+
+**systemd 环境变量**（追加进 `/etc/duplex-recorder/env` 或 unit 的 Environment=）：
+
+```ini
+CONSENT_ROOT=/srv/duplex/consents              # 与录音数据物理隔离，权限 700
+CONSENT_PYTHON=/home/admin/duplex-recorder/.venv/bin/python
+CONSENT_PARTY_B=北京豹款科技有限公司
+CONSENT_PARTY_B_EN=Beijing Baokuan Technology Co., Ltd.   # 英文版协议上的乙方名称
+# CONSENT_DOCS=/opt/duplex-recorder/app/deploy/consent-docs.json   # 默认即此位置
+```
+
+```bash
+sudo mkdir -p /srv/duplex/consents && sudo chown admin:admin /srv/duplex/consents && sudo chmod 700 /srv/duplex/consents
+sudo systemctl restart duplex-recorder
+```
+
+**存储结构**（不进 delivery、不进数据集归档前缀；OSS 归档如需备份另配独立桶权限）：
+
+```
+/srv/duplex/consents/<session_id>/<user_id>.json    签署记录（字段原文 + SHA-256 存证 + IP/UA/时间）
+/srv/duplex/consents/<session_id>/<user_id>.pdf     合成协议（页脚含校验码）
+/srv/duplex/consents/<session_id>/<user_id>.sign.png 手写签名原件
+```
+
+**核对与查询**：
+
+```bash
+curl -s -H "X-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8080/api/consent/list | python3 -m json.tool | head -40
+```
+
+PDF 未被替换的复核公式：`sha256("<consent_id>|<signed_at_ms>|<姓名>|<身份证号>")` 前 10 位 = 页脚 verify 码。
+
+**注意**：协议记录含身份证号与住址（身份信息），`/api/consent/list` 务必只走本机或加 Nginx allow 名单；
+注册页"不含身份信息"的文案已按此现实修订过，若法务调整字段需同步。
+
 ---
 
 ## 10. 监控与日志
@@ -761,7 +816,7 @@ systemctl restart duplex-recorder
 | 已结束的会话一直留在内存（不淘汰） | 长期运行内存缓慢增长 | 每周在无会议时段重启一次服务（状态从 WAL 恢复） |
 | 预写日志为同步整文件写 | 会议很多时，每次进出房 / 元数据更新都重写整个文件 | 单机几十场并发内可接受；更大规模需改为数据库 |
 | 注册接口无服务端限流 | 可被批量注册 | 已在 Nginx 限流（6.2 节） |
-| 前端无录音同意页 | 合规风险 | 上线前补齐（第 2 节） |
+| 授权协议为普通电子签名 | 诉讼场景证据力有限（内部授权凭证足够） | 每份 PDF 带 SHA-256 存证与校验码（9.2 节）；如需更强效力再接第三方电子签 |
 | 外放时的残余回声 | 回声消除已开启，但外放音量过大或设备较差时仍可能有残余串音，串音超标的场次会被流水线拦截 | 入会页推荐佩戴耳机；外放时调低音量 |
 | 会中可切换麦克风 | 同一分轨前后音色可能不同 | 切换时刻记入 manifest 与标注并告警，质检时重点复核 |
 

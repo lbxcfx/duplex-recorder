@@ -36,6 +36,7 @@ import {
 import {
   t, translateMessage, applyDocumentLanguage, getLanguage, languageName, rememberLanguage, UI_LANGUAGES, LANGUAGE_INFO,
 } from '../src/client/i18n/index.js';
+import { consentText } from '../src/client/i18n/consent-strings.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -472,6 +473,7 @@ const STATE_LABEL = {
 async function refreshMeetings() {
   const list = $('meeting-list');
   try {
+    await refreshConsent();
     const { meetings } = await api('/api/meetings');
     if (!meetings.length) {
       list.innerHTML = '<div class="meeting-empty"><div class="empty-cup">☕</div><p></p><p class="empty-sub"></p></div>';
@@ -505,12 +507,220 @@ async function refreshMeetings() {
       join.disabled = m.state === 'CLOSED' || m.state === 'GONE';
       join.addEventListener('click', () => startJoin(m.meeting_code));
       item.append(time, info, state, join);
+      // 数据采集授权：会议结束后未签 → [授权] 按钮；已签 → 徽标
+      const el = consentMine?.eligibility?.[m.session_id];
+      if (el?.can_sign) {
+        const btn = document.createElement('button');
+        btn.className = 'btn-ghost meeting-join consent-btn';
+        btn.textContent = consentText(consentUiLang(), '授权');
+        btn.addEventListener('click', () => openConsent(m));
+        item.append(btn);
+      } else if (el?.reason === 'signed') {
+        const badge = document.createElement('span');
+        badge.className = 'consent-done';
+        badge.textContent = consentText(consentUiLang(), '✓ 已授权');
+        item.append(badge);
+      }
       return item;
     }));
   } catch (e) {
     if (e.status !== 401) toast(t('会议列表加载失败：{0}', e.message));
   }
 }
+
+// ───────────────────────── 数据采集授权协议 ─────────────────────────
+
+let consentStatus = null;                 // /api/consent/status
+let consentMine = { items: [], eligibility: {} };
+const consentDocCache = {};               // lang → 协议文本
+let consentMeeting = null;                // 当前签署的会议
+let consentLang = 'zh';
+let signCtx = null;
+let signDirty = false;
+
+/** 授权文案语言：列表按钮/徽标用"默认协议语言"（中文界面=中文，其余=英文） */
+const consentUiLang = () => (getLanguage() === 'zh' ? 'zh' : 'en');
+const ct = (lang, key, ...args) => consentText(lang, key, ...args);
+
+async function refreshConsent() {
+  try {
+    consentStatus = await api('/api/consent/status');
+    consentMine = consentStatus.ready ? await api('/api/consent/mine') : { items: [], eligibility: {} };
+  } catch {
+    consentStatus = null;
+    consentMine = { items: [], eligibility: {} };
+  }
+}
+
+const isTouchDevice = () => globalThis.matchMedia?.('(pointer: coarse)').matches
+  || 'ontouchstart' in globalThis;
+
+async function fetchConsentDoc(lang) {
+  if (!consentDocCache[lang]) consentDocCache[lang] = (await api(`/api/consent/doc?lang=${lang}`)).doc;
+  return consentDocCache[lang];
+}
+
+function renderConsentDoc(doc) {
+  const box = $('consent-doc');
+  box.textContent = '';
+  const line = (text, cls = '') => {
+    const p = document.createElement('p');
+    if (cls) p.className = cls;
+    p.textContent = text;
+    box.append(p);
+    return p;
+  };
+  line(doc.title, 'consent-title');
+  // 阅读页把 {name} 等占位符渲染成空白填写位（提交后 PDF 才会填入实际值）
+  for (const parts of doc.info_lines) {
+    line(parts.map((s) => (s.startsWith('{') ? '＿＿＿＿＿＿＿' : s)).join(' '));
+  }
+  line(`${doc.party_b.prefix} ＿＿＿＿＿＿＿＿ ${doc.party_b.suffix}`);
+  line(doc.intro);
+  for (const c of doc.clauses) line(c);
+  line(doc.note, 'consent-note');
+  line(`${doc.sign_a}　${doc.date_label}＿＿＿＿＿＿`);
+  line(`${doc.sign_b}　${doc.date_label}＿＿＿＿＿＿`);
+  // 已滚到底才允许勾选"已阅读"；短文一屏可见时直接放开
+  const read = $('consent-read');
+  read.disabled = true;
+  read.checked = false;
+  requestAnimationFrame(() => {
+    if (box.scrollHeight <= box.clientHeight + 8) read.disabled = false;
+  });
+}
+
+$('consent-doc').addEventListener('scroll', () => {
+  const box = $('consent-doc');
+  if (box.scrollTop + box.clientHeight >= box.scrollHeight - 8) $('consent-read').disabled = false;
+});
+
+function setupSignCanvas() {
+  const cv = $('consent-sign-canvas');
+  const dpr = Math.min(2, globalThis.devicePixelRatio || 1);
+  cv.width = Math.max(320, cv.clientWidth) * dpr;
+  cv.height = 160 * dpr;
+  signCtx = cv.getContext('2d');
+  signCtx.scale(dpr, dpr);
+  clearSignPad();
+  let drawing = false;
+  const pos = (e) => {
+    const r = cv.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  };
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    // 捕获失败不影响绘制（只是收不到元素外的 move）；个别浏览器/合成事件会抛 NotFoundError
+    try { cv.setPointerCapture(e.pointerId); } catch { /* 继续无捕获绘制 */ }
+    drawing = true;
+    const [x, y] = pos(e);
+    signCtx.beginPath();
+    signCtx.moveTo(x, y);
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (!drawing) return;
+    const [x, y] = pos(e);
+    signCtx.lineTo(x, y);
+    signCtx.strokeStyle = '#111';
+    signCtx.lineWidth = 2.4;
+    signCtx.lineCap = 'round';
+    signCtx.lineJoin = 'round';
+    signCtx.stroke();
+    signDirty = true;
+  });
+  for (const ev of ['pointerup', 'pointercancel']) cv.addEventListener(ev, () => { drawing = false; });
+}
+
+function clearSignPad() {
+  if (!signCtx) return;
+  const cv = signCtx.canvas;
+  signCtx.save();
+  signCtx.setTransform(1, 0, 0, 1, 0, 0);
+  signCtx.fillStyle = '#fff';
+  signCtx.fillRect(0, 0, cv.width, cv.height);
+  signCtx.restore();
+  signDirty = false;
+}
+
+$('btn-sign-clear').addEventListener('click', clearSignPad);
+
+async function openConsent(m) {
+  consentMeeting = m;
+  $('consent-error').textContent = '';
+  // 文本语言：中文浏览器/中文界面默认中文版，其余默认英文版（可手动切换）
+  const nav = (globalThis.navigator?.languages ?? [globalThis.navigator?.language ?? '']).join(',');
+  consentLang = (getLanguage() === 'zh' || /zh[-_,]/i.test(nav)) ? 'zh' : 'en';
+  const desktop = !isTouchDevice() && !consentStatus?.allow_desktop_sign;
+  $('consent-sign-box').hidden = desktop;
+  $('consent-desktop-note').hidden = !desktop;
+  $('btn-consent-submit').disabled = desktop;
+  for (const id of ['consent-name', 'consent-idno', 'consent-phone', 'consent-addr']) $(id).value = '';
+  $('consent-adult').checked = false;
+  openModal('modal-consent');
+  await showConsentLang();
+  if (!desktop) setupSignCanvas();
+}
+
+async function showConsentLang() {
+  let doc;
+  try {
+    doc = await fetchConsentDoc(consentLang);
+  } catch (e) {
+    $('consent-error').textContent = ct(consentLang, e.message);
+    return;
+  }
+  // 弹窗内所有静态标签跟随协议文本语言（仅中/英，见 i18n/consent-strings.js）
+  for (const el of $('modal-consent').querySelectorAll('[data-ci]')) {
+    el.textContent = ct(consentLang, el.dataset.ci);
+  }
+  $('consent-doc-info').textContent = ct(consentLang,
+    '协议文本：{0}（版本 {1}）', consentLang === 'zh' ? '中文' : 'English',
+    consentStatus?.doc_version ?? '',
+  );
+  $('btn-consent-lang').textContent = consentLang === 'zh' ? ct(consentLang, '切换为英文文本') : ct(consentLang, '切换为中文文本');
+  renderConsentDoc(doc);
+}
+
+$('btn-consent-lang').addEventListener('click', async () => {
+  consentLang = consentLang === 'zh' ? 'en' : 'zh';
+  await showConsentLang();
+});
+
+$('btn-consent-submit').addEventListener('click', async () => {
+  const err = $('consent-error');
+  err.textContent = '';
+  if (!$('consent-read').checked) { err.textContent = ct(consentLang, '请先阅读协议全文并勾选"已阅读并完全理解"'); return; }
+  if (!$('consent-adult').checked) { err.textContent = ct(consentLang, '未满 18 周岁须由监护人线下签署，请联络采集方'); return; }
+  const fields = {
+    name: $('consent-name').value.trim(),
+    id_no: $('consent-idno').value.trim(),
+    phone: $('consent-phone').value.trim(),
+    address: $('consent-addr').value.trim(),
+  };
+  for (const [k, v] of Object.entries(fields)) {
+    if (!v) { err.textContent = ct(consentLang, '请填写{0}', { name: ct(consentLang, '姓名'), id_no: ct(consentLang, '身份证号'), phone: ct(consentLang, '联系电话'), address: ct(consentLang, '常住地址') }[k]); return; }
+  }
+  if (!signDirty) { err.textContent = ct(consentLang, '请先在签名框内手写签名'); return; }
+  const png = $('consent-sign-canvas').toDataURL('image/png');
+  $('btn-consent-submit').disabled = true;
+  try {
+    await api('/api/consent/sign', 'POST', {
+      session_id: consentMeeting.session_id,
+      doc_lang: consentLang,
+      fields,
+      signature_png: png,
+      agreed: true,
+      adult: true,
+      sign_device: isTouchDevice() ? 'touch' : 'desktop',
+    });
+    closeModal('modal-consent');
+    toast(ct(consentLang, '授权完成，感谢配合'));
+    refreshMeetings();
+  } catch (e) {
+    err.textContent = ct(consentLang, e.message);
+    $('btn-consent-submit').disabled = false;
+  }
+});
 
 // ── 预定会议 ──
 

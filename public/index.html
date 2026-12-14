@@ -21,6 +21,7 @@
 <link rel="modulepreload" href="/src/client/playback/jitter.js">
 <link rel="modulepreload" href="/src/client/ui/micicon.js">
 <link rel="modulepreload" href="/src/client/i18n/index.js">
+<link rel="modulepreload" href="/src/client/i18n/consent-strings.js">
 <link rel="modulepreload" href="/src/client/ui/selfcheck.js">
 <link rel="modulepreload" href="/src/client/capture/worklet-protocol.js">
 <link rel="modulepreload" href="/src/client/capture/decimate.js">
@@ -474,6 +475,38 @@
     <h2>本次采集失败</h2>
     <p id="failed-reason" class="err"></p>
     <button id="btn-retry" class="btn-primary">返回主页</button>
+  </div>
+</div>
+
+<!-- ═══════════ 弹窗：数据采集授权协议（每场会议每人签一份） ═══════════ -->
+<div id="modal-consent" class="modal-mask" hidden>
+  <div class="modal consent-modal">
+    <div class="modal-head"><h3 data-ci="会议数据采集授权"></h3><button class="modal-close" data-close="modal-consent">✕</button></div>
+    <div class="modal-body">
+      <div class="consent-doc-head">
+        <span id="consent-doc-info"></span>
+        <button id="btn-consent-lang" class="btn-ghost btn-mini"></button>
+      </div>
+      <div id="consent-doc" class="consent-doc" tabindex="0"></div>
+      <label class="check-line"><input type="checkbox" id="consent-read" disabled><span data-ci="我已阅读并完全理解上述声明的全部内容"></span></label>
+      <label class="check-line"><input type="checkbox" id="consent-adult"><span data-ci="我确认已年满 18 周岁"></span></label>
+      <div class="form-grid consent-fields">
+        <label><span data-ci="姓名"></span><input id="consent-name" maxlength="32" autocomplete="off"></label>
+        <label><span data-ci="身份证号"></span><input id="consent-idno" maxlength="32" autocomplete="off"></label>
+        <label><span data-ci="联系电话"></span><input id="consent-phone" maxlength="20" autocomplete="off" inputmode="tel"></label>
+        <label><span data-ci="常住地址"></span><input id="consent-addr" maxlength="120" autocomplete="off"></label>
+      </div>
+      <div class="sign-box" id="consent-sign-box">
+        <div class="sign-label" data-ci="手写签名（请用手指在框内签名）"></div>
+        <canvas id="consent-sign-canvas"></canvas>
+        <button id="btn-sign-clear" class="btn-ghost btn-mini" type="button" data-ci="清除重写"></button>
+      </div>
+      <p id="consent-desktop-note" class="consent-desktop-note" hidden data-ci="签名必须在手机上完成：请用手机浏览器打开本站并登录同一账号，在「我的会议」中找到本场会议， 点 [授权] 填写信息并手写签名。"></p>
+      <p id="consent-error" class="err"></p>
+    </div>
+    <div class="modal-foot">
+      <button id="btn-consent-submit" class="btn-primary btn-block" data-ci="签名并提交授权"></button>
+    </div>
   </div>
 </div>
 

@@ -12,7 +12,7 @@
  */
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
-import { SESSION, assertConstantsConsistent } from '../../../contracts/index.js';
+import { SESSION, CONSENT, assertConstantsConsistent } from '../../../contracts/index.js';
 import { SessionStateError, State } from '../orchestrator/session.js';
 import { ChunkUploadError } from '../upload/chunks.js';
 import {
@@ -25,6 +25,7 @@ import {
 } from './http.js';
 import { Router } from './router.js';
 import { SpeakerMetaStore } from './speaker-meta.js';
+import { CONSENT_ERR_NOT_FOUND, CONSENT_ERR_NO_TEMPLATE } from '../portal/consent.js';
 import { DistributionReport } from '../report/distribution.js';
 import { AuthService } from '../portal/auth.js';
 import { createLiveKitToken } from '../rtc/livekit.js';
@@ -109,6 +110,7 @@ function mapError(e) {
  * @param {import('./static.js').StaticFileService} [deps.staticFiles] M7 静态文件（客户端页面）
  * @param {import('../portal/auth.js').AuthService} [deps.auth] 门户账号（注册/登录）
  * @param {import('../portal/meetings.js').MeetingService} [deps.meetings] 会议预定（会议号）
+ * @param {import('../portal/consent.js').ConsentService} [deps.consent] 数据采集授权协议（签署/存证）
  * @param {string|null} [deps.adminToken] 运维口令（门户启用时 close/manifest/qa/report 须携带
  *   `X-Admin-Token`；未配置则仅允许本机回环访问）
  * @param {import('../upload/store.js').ObjectStore|null} [deps.store] 持久化 manifest / QA（报表重启不丢）
@@ -127,6 +129,7 @@ export function createApiServer({
   staticFiles = null,
   auth = null,
   meetings = null,
+  consent = null,
   adminToken = null,
   store = null,
   rtc = null,
@@ -397,6 +400,101 @@ export function createApiServer({
       sendJson(res, 200, { ...m, is_owner: meetings.ownerOfSession(m.session_id) === user.user_id });
     });
   }
+
+  // ───────────────────────── 数据采集授权协议 ─────────────────────────
+  // 每场会议每位参会人签一份：阅读文本 → 手填个人信息 → 手机手写签名 → 服务端合成 PDF 存证。
+  // 存储与录音数据物理隔离（见 portal/consent.js 头注）；未注入服务时整组路由 404。
+
+  if (auth && consent) {
+    /** 客户端申报 IP：优先 Cloudflare 回源头 */
+    const clientIp = (req) => String(
+      req.headers['cf-connecting-ip'] ?? req.socket?.remoteAddress ?? '',
+    ).slice(0, 64) || null;
+
+    router.add('GET', '/api/consent/status', (req, res) => {
+      currentUser(req);
+      sendJson(res, 200, {
+        ready: consent.ready,
+        doc_version: CONSENT.DOC_VERSION,
+        allow_desktop_sign: CONSENT.ALLOW_DESKTOP_SIGN,
+      });
+    });
+
+    // 协议全文（供页面阅读展示；文本来自法务模板提取件）
+    router.add('GET', '/api/consent/doc', (req, res) => {
+      currentUser(req);
+      if (!consent.ready) throw new HttpError(503, CONSENT_ERR_NO_TEMPLATE);
+      const q = new URL(req.url ?? '/', 'http://localhost').searchParams.get('lang');
+      const lang = q === 'zh' || q === 'en' ? q : 'en';
+      sendJson(res, 200, {
+        lang,
+        doc_version: CONSENT.DOC_VERSION,
+        party_b: consent.partyBFor(lang) ?? '',
+        doc: consent.docs[lang],
+      });
+    });
+
+    // 我的签署记录 + 各会议可签状态（会议列表徽标用）
+    router.add('GET', '/api/consent/mine', (req, res) => {
+      const user = currentUser(req);
+      const items = consent.listForUser(user.user_id);
+      const eligibility = {};
+      for (const s of orchestrator.list()) {
+        const el = consent.eligibility(s.sessionId, user.user_id);
+        if (el.can_sign || el.reason === 'signed') eligibility[s.sessionId] = el;
+      }
+      sendJson(res, 200, { items, eligibility });
+    });
+
+    router.add('POST', '/api/consent/sign', async (req, res) => {
+      const user = currentUser(req);
+      const body = await readJsonBody(req);
+      const record = await consent.sign({
+        userId: user.user_id,
+        sessionId: body.session_id,
+        docLang: body.doc_lang,
+        fields: body.fields,
+        signaturePng: body.signature_png,
+        agreed: body.agreed,
+        adult: body.adult,
+        signDevice: body.sign_device,
+        ip: clientIp(req),
+        userAgent: String(req.headers['user-agent'] ?? ''),
+      });
+      sendJson(res, 201, {
+        consent_id: record.consent_id,
+        session_id: record.session_id,
+        doc_lang: record.doc_lang,
+        signed_at_ms: record.signed_at_ms,
+        pdf_sha256: record.pdf_sha256,
+      });
+    });
+
+    // 本人下载已签协议（运维走 /api/consent/list + 本机文件）
+    router.add('GET', '/api/consent/pdf/:sessionId', (req, res, params) => {
+      const user = currentUser(req);
+      const sessionId = requireId(params.sessionId, 'sessionId');
+      const pdf = consent.getPdf(sessionId, user.user_id, user.user_id, false);
+      if (!pdf) throw new HttpError(404, CONSENT_ERR_NOT_FOUND);
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(pdf.length),
+        'Content-Disposition': `attachment; filename="consent-${sessionId}.pdf"`,
+        'Cache-Control': 'no-store',
+      });
+      res.end(pdf);
+    });
+  }
+
+  // 运维：全量签署记录（含身份信息字段原文，务必仅经 X-Admin-Token 暴露）
+  router.add('GET', '/api/consent/list', (req, res) => {
+    requireOps(req);
+    if (!consent) {
+      sendJson(res, 200, { items: [] });
+      return;
+    }
+    sendJson(res, 200, { items: consent.listAll() });
+  });
 
   // ───────────────────────── 健康 ─────────────────────────
 

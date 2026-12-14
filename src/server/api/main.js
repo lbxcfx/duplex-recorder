@@ -24,6 +24,7 @@ import { StaticFileService } from './static.js';
 import { SpeakerMetaStore } from './speaker-meta.js';
 import { AuthService } from '../portal/auth.js';
 import { MeetingService } from '../portal/meetings.js';
+import { ConsentService, loadConsentDocs, createPythonRenderer } from '../portal/consent.js';
 import { liveKitConfigFromEnv } from '../rtc/livekit.js';
 import { ensureDevCert, localIPv4s } from '../../../scripts/gen-dev-cert.mjs';
 
@@ -166,6 +167,24 @@ try {
   if (n > 0) console.log(`[duplex-recorder] 已恢复 ${n} 场预定会议`);
 } catch { /* 首次启动无日志 */ }
 
+// ── 数据采集授权协议（每场会议每人一份；存储与录音数据物理隔离） ──
+const consentDocsPath = process.env.CONSENT_DOCS ?? resolve(PROJECT_ROOT, 'deploy/consent-docs.json');
+const consent = new ConsentService({
+  root: process.env.CONSENT_ROOT ?? join(storeRoot, 'consents'),
+  orchestrator,
+  docs: loadConsentDocs(consentDocsPath),
+  partyB: process.env.CONSENT_PARTY_B ?? '',
+  partyBEn: process.env.CONSENT_PARTY_B_EN ?? process.env.CONSENT_PARTY_B ?? '',
+  renderer: createPythonRenderer({
+    pythonBin: process.env.CONSENT_PYTHON ?? 'python3',
+    scriptPath: resolve(PROJECT_ROOT, 'scripts/render_consent.py'),
+  }),
+});
+if (!consent.ready) {
+  console.log(`[duplex-recorder] 授权协议模板缺失（${consentDocsPath}）：签署功能未启用`
+    + '——提取命令见 scripts/extract_consent_docs.py 头注');
+}
+
 const transport = new LocalWebSocketTransport({
   orchestrator, recorders, clock, auth, recorderToken,
 });
@@ -188,7 +207,7 @@ if (refRestored > 0) console.log(`[duplex-recorder] 已恢复 ${refRestored} 条
 const rtc = liveKitConfigFromEnv(process.env);
 const api = createApiServer({
   orchestrator, uploads, recorders, transport, staticFiles, speakerMeta,
-  auth, meetings, adminToken, store, rtc,
+  auth, meetings, consent, adminToken, store, rtc,
 });
 console.log(rtc
   ? `[duplex-recorder] 会中实时收听：WebRTC（LiveKit ${rtc.url}），失败时回退 WS`
