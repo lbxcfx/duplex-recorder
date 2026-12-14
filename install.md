@@ -61,7 +61,7 @@ Node 服务 duplex-recorder（systemd 守护）
 | 项 | 建议 |
 |---|---|
 | 系统 | Ubuntu 24.04 LTS（自带 Python 3.12） |
-| CPU / 内存 | 4 vCPU / 8 GB（流水线处理一场 45 分钟会议峰值约 2–3 GB，按场串行） |
+| CPU / 内存 | 4 vCPU / 8 GB 起步；90 分钟会议流水线峰值约 4–6 GB（按场串行），长会议建议 16 GB |
 | 磁盘 | 数据盘单独挂载到 `/srv/duplex`，容量按 1.2 节估算；建议云盘 + 快照 |
 | 带宽 | ≥ 100 Mbps |
 | 时间同步 | 开启 NTP（`timedatectl set-ntp true`），交付文件名里的录制时间取系统时间 |

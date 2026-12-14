@@ -85,11 +85,11 @@ test('§3.1 D = T_end − T0；N = round(D × 48000 / 1000)（v3.1 交付 48k）
   const c = new FakeClock(0);
   const s = new Session(baseInput(), c);
   s.startRecording();
-  c.advance(2700000);            // 45 分钟满场
+  c.advance(SESSION.MAX_SEC * 1000);   // 满场（v3.2 起 90 分钟）
   const tEnd = s.closeRecording('timeout');
-  assert.equal(tEnd, 2700000);
-  assert.equal(s.durationMs, 2700000);
-  assert.equal(s.targetSamples, 129600000);
+  assert.equal(tEnd, SESSION.MAX_SEC * 1000);
+  assert.equal(s.durationMs, SESSION.MAX_SEC * 1000);
+  assert.equal(s.targetSamples, 259200000);
   assert.equal(s.targetSamples, targetSamples(s.durationMs));
 });
 
@@ -105,7 +105,7 @@ test('§3.1 T_end 冻结后不可延长（再次 closeRecording 被状态机拒�
   assert.equal(s.durationMs, 1000);
 });
 
-test('§3.1 房间时长超过 45min 硬上限：手动关闭被拒绝，须走 timeout 精确钉住', () => {
+test('§3.1 房间时长超过硬上限：手动关闭被拒绝，须走 timeout 精确钉住', () => {
   const c = new FakeClock(0);
   const s = new Session(baseInput(), c);
   s.startRecording();
@@ -117,14 +117,14 @@ test('§3.1 房间时长超过 45min 硬上限：手动关闭被拒绝，须走 
   assert.equal(s.durationMs, SESSION.MAX_SEC * 1000);
 });
 
-test('§3.1 timeout 关闭：D 精确等于 45 分钟（不随 tick 轮询抖动）', () => {
+test('§3.1 timeout 关闭：D 精确等于硬上限（不随 tick 轮询抖动）', () => {
   const c = new FakeClock(0);
   const s = new Session(baseInput(), c);
   s.startRecording();
   c.advance(SESSION.MAX_SEC * 1000 + 1234);   // tick 迟到 1234ms
   s.closeRecording('timeout');
   assert.equal(s.durationMs, SESSION.MAX_SEC * 1000, '硬上限必须是确定值');
-  assert.equal(s.targetSamples, 129600000);
+  assert.equal(s.targetSamples, 259200000);
 });
 
 test('§3.1 手动关闭在容差内允许（tick 尚未触发的正常情形）', () => {
@@ -292,7 +292,7 @@ test('§3.1 tick：宽限期内有人重新加入则不关闭', () => {
   assert.equal(o.get('s1').state, State.RECORDING);
 });
 
-test('§3.1 tick：达到 45min 硬上限 → CLOSING(timeout)，D 精确等于上限', () => {
+test('§3.1 tick：达到硬上限 → CLOSING(timeout)，D 精确等于上限', () => {
   const c = new FakeClock(0);
   const o = new SessionOrchestrator({ clock: c });
   o.createSession(baseInput());
@@ -306,7 +306,7 @@ test('§3.1 tick：达到 45min 硬上限 → CLOSING(timeout)，D 精确等于�
   assert.deepEqual(o.tick(), [{ sessionId: 's1', reason: 'timeout' }]);
   const s = o.get('s1');
   assert.equal(s.durationMs, SESSION.MAX_SEC * 1000, '硬上限必须精确，不随 tick 抖动');
-  assert.equal(s.targetSamples, 129600000);
+  assert.equal(s.targetSamples, 259200000);
 });
 
 test('§3.1 tick：非 RECORDING 状态不触发关闭', () => {

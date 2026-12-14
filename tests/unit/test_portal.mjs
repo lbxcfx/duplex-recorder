@@ -162,13 +162,15 @@ test('会议预定：生成 9 位会议号 + 底层 session（CREATED），sessi
 
 test('会议预定：时长档位受方案 §3.1 硬上限约束', () => {
   const { meetings } = makeMeetings();
+  assert.deepEqual([...DURATION_CHOICES_MIN], [15, 30, 45, 60, 75, 90]);
   for (const d of DURATION_CHOICES_MIN) {
     assert.ok(d * 60 <= SESSION.MAX_SEC);
     meetings.schedule({ ownerUserId: 'u1', topic: 't', language: 'de', durationMin: d });
   }
   assert.throws(
-    () => meetings.schedule({ ownerUserId: 'u1', topic: 't', language: 'de', durationMin: 60 }),
+    () => meetings.schedule({ ownerUserId: 'u1', topic: 't', language: 'de', durationMin: 100 }),
     /时长/,
+    '非档位时长必须被拒',
   );
   assert.throws(() => meetings.schedule({ ownerUserId: 'u1', topic: '', language: 'de' }), /主题/);
   assert.throws(() => meetings.schedule({ ownerUserId: 'u1', topic: 't', language: '' }), /language/);

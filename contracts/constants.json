@@ -3,7 +3,7 @@
     "description": "唯一真相源：所有模块必须从此文件加载常量，禁止在代码中硬编码。",
     "baseline": "docs/product-spec-v3.0.md",
     "schema_version": "2.0",
-    "revision": "v3.1（2026-12-11）：交付 48kHz（与采集同率，不再降采样）；会中实时语音上下行 16kHz（省流量）；参考轨按 16kHz 原样保存"
+    "revision": "v3.2（2026-12-14）：会议时长上限 45 → 90 分钟，新增 60/75/90 档；其余同 v3.1"
   },
 
   "AUDIO": {
@@ -29,7 +29,7 @@
   "LANGUAGES": ["zh", "en", "de", "fr", "es", "pt", "tr", "id", "ja", "it", "fa", "hi", "af", "ms", "sw", "bn", "ur", "my", "km", "tl", "lo"],
 
   "SESSION": {
-    "MAX_SEC": 2700,
+    "MAX_SEC": 5400,
     "MIN_SEC": 0,
     "MAX_PARTICIPANTS": 17,
     "MAX_SPEAKERS": 15,
@@ -38,6 +38,7 @@
     "UPLOAD_IDLE_CLOSE_MIN": 60,
     "MIN_VALID_SPEECH_RATIO": 0.25,
     "MIN_VALID_SPEECH_RATIO_APPLIES_FROM_SEC": 900,
+    "DURATION_CHOICES_MIN": [15, 30, 45, 60, 75, 90],
     "ONLINE_FLOOR": 2,
     "ONLINE_FLOOR_DURATION_MS": 30000,
     "TICK_INTERVAL_MS": 250,

@@ -100,7 +100,7 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
 | `LIVE_SAMPLE_RATE` / `LIVE_FRAME_SAMPLES` | 16000 / 320 | v3.1：会中实时上下行与服务端参考轨 16k |
 | `FRAME_SAMPLES_RAW` / `FRAME_MS` | 960 / 20 | §3.3 |
 | `CHUNK_SEC` / `CHUNK_SAMPLES_RAW` | 30 / 1440000 | §3.4.1 |
-| `MAX_SESSION_SEC` | 2700 | §3.1（Q11 45min） |
+| `MAX_SESSION_SEC` | 5400 | v3.2（2026-12-14 需求方确认：45 → 90min） |
 | `IDB_SOFT_CAP_MB` / `IDB_HARD_CAP_MB` | 20 / 320 | §3.4.1 |
 | `MUTE_DEBOUNCE_MS` | 500 | §3.2 |
 | `BOUNDARY_EXCLUSION_MS` | 200 | §3.2 / §4.2 |
@@ -135,7 +135,7 @@ LiveKit/WS ──媒体帧──→ Transport ──→ ReferenceRecorder ──
   // ── 时间轴（服务端单调时钟，唯一零点） ──
   "t0_mono_ms": 1000000,
   "t_end_mono_ms": 3700000,
-  "duration_ms": 2700000,              // D
+  "duration_ms": 5400000,              // D
   "target_samples": 129600000,         // N = round(D × 48000 / 1000)（v3.1 交付 48k）
   "sample_rate": 48000,                // 交付 / 本地分片采样率
   "ref_sample_rate": 16000,            // 参考轨（实时链路）采样率

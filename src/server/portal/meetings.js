@@ -13,8 +13,8 @@ import { randomInt } from 'node:crypto';
 import { PORTAL, SESSION } from '../../../contracts/index.js';
 import { HttpError } from '../common/input.js';
 
-/** 允许预定的时长档位（分钟）。上限 = 方案 §3.1 硬上限 45 分钟。 */
-export const DURATION_CHOICES_MIN = Object.freeze([15, 30, 45]);
+/** 允许预定的时长档位（分钟）。上限 = SESSION.MAX_SEC（v3.2 起 90 分钟）。 */
+export const DURATION_CHOICES_MIN = Object.freeze([...SESSION.DURATION_CHOICES_MIN]);
 
 export class MeetingService {
   /**

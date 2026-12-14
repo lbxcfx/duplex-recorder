@@ -19,8 +19,8 @@ test('§2.1 常量自检通过（防止契约被误改）', () => {
   assert.equal(assertConstantsConsistent(), true);
 });
 
-test('§3.1 时间轴常量：45 分钟硬上限、15+2 名额', () => {
-  assert.equal(SESSION.MAX_SEC, 2700, 'Q11 单场硬上限 45 分钟');
+test('§3.1 时间轴常量：90 分钟硬上限（v3.2）、15+2 名额', () => {
+  assert.equal(SESSION.MAX_SEC, 5400, 'v3.2 单场硬上限 90 分钟');
   assert.equal(SESSION.MAX_PARTICIPANTS, 17, '15 真人 + 1 Leader + 1 Standby');
   assert.equal(SESSION.MAX_SPEAKERS, 15);
   assert.equal(SESSION.ALL_LEFT_GRACE_MS, 10000, '全员离开 10s 宽限');

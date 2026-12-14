@@ -290,7 +290,7 @@ export class Session {
    * RECORDING → CLOSING，冻结 T_end（不可延长）。
    *
    * `reason === 'timeout'` 时 T_end 被**精确钉在** `T0 + MAX_SEC × 1000`，
-   * 使 45 分钟硬上限成为确定值（不随 tick 轮询抖动）。其余原因取当前时刻。
+   * 使时长硬上限（SESSION.MAX_SEC）成为确定值（不随 tick 轮询抖动）。其余原因取当前时刻。
    *
    * @param {string} reason 'manual' | 'all-left' | 'timeout'
    * @returns {number} T_end
@@ -371,7 +371,7 @@ export class Session {
  * **时间推进完全由注入的 MonotonicClock 驱动**（`tick()`），不使用 setTimeout。
  * 原因：宽限期与硬上限若用真实定时器，会与"T_end 取自单调时钟"不同源，
  * 在测试（FakeClock）与生产（SystemMonotonicClock）下行为不一致，
- * 且真实定时器有轮询抖动，会让 45 分钟硬上限变成"约 45 分钟"。
+ * 且真实定时器有轮询抖动，会让时长硬上限变成"约 MAX_SEC"。
  * API 层负责以 `SESSION.TICK_INTERVAL_MS` 为周期调用 `tick()`。
  */
 export class SessionOrchestrator {
@@ -560,7 +560,7 @@ export class SessionOrchestrator {
   }
 
   /**
-   * 开始录制：置 T0。45 分钟硬上限由 tick() 判定。
+   * 开始录制：置 T0。时长硬上限（SESSION.MAX_SEC）由 tick() 判定。
    * @param {string} sessionId
    * @returns {number} T0
    */
@@ -587,7 +587,7 @@ export class SessionOrchestrator {
    *
    * 对每个 RECORDING 状态的 session 检查：
    *   1. 全员离开 + 10s 宽限期满 → CLOSING('all-left')
-   *   2. 达到 45 分钟硬上限 → CLOSING('timeout')，T_end 精确钉在 T0 + MAX_SEC×1000
+   *   2. 达到时长硬上限 → CLOSING('timeout')，T_end 精确钉在 T0 + MAX_SEC×1000
    *
    * @returns {Array<{sessionId: string, reason: string}>} 本次触发关闭的 session
    */

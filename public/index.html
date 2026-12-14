@@ -205,11 +205,7 @@
         <input id="sch-time" type="time">
       </div>
       <div class="field-row"><span class="field-label">时长</span>
-        <select id="sch-duration">
-          <option value="15">15分钟</option>
-          <option value="30" selected>30分钟</option>
-          <option value="45">45分钟</option>
-        </select>
+        <select id="sch-duration"><!-- 选项由 app.js 按 contracts SESSION.DURATION_CHOICES_MIN 生成 --></select>
       </div>
       <div class="field-row"><span class="field-label">语种</span>
         <select id="sch-language"><!-- 选项由 app.js 按 contracts LANGUAGES 生成 --></select>

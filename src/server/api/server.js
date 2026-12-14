@@ -167,7 +167,7 @@ export function createApiServer({
 
   /**
    * 需要落参考轨的说话人：只含开过麦的人。全程闭麦的参会人不录制，
-   * 不为其生成整场全零参考轨（45 分钟 ≈ 260MB/人）。
+   * 不为其生成整场全零参考轨（90 分钟 ≈ 520MB/人）。
    * @param {string} sessionId
    * @param {Array<object>} metas
    * @returns {string[]}

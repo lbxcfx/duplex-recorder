@@ -48,6 +48,15 @@ const $ = (id) => document.getElementById(id);
  */
 const DEFAULT_REC_LANGUAGE = getLanguage() !== 'zh' && LANGUAGES.includes(getLanguage()) ? getLanguage() : 'de';
 
+/** 填充时长档位（预定会议）：顺序 = contracts SESSION.DURATION_CHOICES_MIN；标签不占翻译键 */
+function fillDurationSelect(sel, value) {
+  sel.textContent = '';
+  for (const m of SESSION.DURATION_CHOICES_MIN) {
+    sel.append(new Option(getLanguage() === 'zh' ? `${m}分钟` : `${m} min`, String(m)));
+  }
+  sel.value = SESSION.DURATION_CHOICES_MIN.includes(Number(value)) ? String(value) : '30';
+}
+
 /** 填充录音语种下拉框（注册 / 预定会议）：顺序 = contracts LANGUAGES。 */
 function fillLanguageSelect(sel, value) {
   sel.textContent = '';
@@ -730,6 +739,7 @@ $('btn-open-schedule').addEventListener('click', () => {
   const now = new Date(Date.now() + 5 * 60000);
   $('sch-date').value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   $('sch-time').value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  fillDurationSelect($('sch-duration'), 30);
   fillLanguageSelect($('sch-language'), authUser.language);
   openModal('modal-schedule');
 });
